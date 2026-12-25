@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""ABDUL MD [dock] userbot — fancy menu, autoview, delspam, yt-dlp latest + missing_pot."""
+"""ABDUL MD [dock] userbot — fancy menu, autoview, delspam, fixed yt-dlp play."""
 import asyncio
 import base64
 import io
 import json
 import logging
 import os
+import shutil
+import tempfile
 import time
 from dotenv import load_dotenv
 from telethon import TelegramClient, events
@@ -133,7 +135,7 @@ def menu_text():
     )
 
 
-@client.on(events.NewMessage(pattern=r"^\.menu$"))
+@client.on(events.NewMessage(pattern=r"^\.menu$", outgoing=True))
 async def menu(event):
     text = menu_text()
 
@@ -171,7 +173,7 @@ async def menu(event):
 
 
 # ================= OWNER =================
-@client.on(events.NewMessage(pattern=r"^\.owner$"))
+@client.on(events.NewMessage(pattern=r"^\.owner$", outgoing=True))
 async def owner_cmd(event):
     await safe_reply(
         event,
@@ -180,7 +182,7 @@ async def owner_cmd(event):
 
 
 # ================= BRANDING =================
-@client.on(events.NewMessage(pattern=r"^\.botname\s+(.+)$"))
+@client.on(events.NewMessage(pattern=r"^\.botname\s+(.+)$", outgoing=True))
 async def botname(event):
     new_name = event.pattern_match.group(1).strip()
     SETTINGS["name"] = new_name
@@ -188,7 +190,7 @@ async def botname(event):
     await safe_reply(event, f"Bot name set to: {new_name}")
 
 
-@client.on(events.NewMessage(pattern=r"^\.botbio\s+(.+)$"))
+@client.on(events.NewMessage(pattern=r"^\.botbio\s+(.+)$", outgoing=True))
 async def botbio(event):
     bio = event.pattern_match.group(1).strip()
     SETTINGS["bio"] = bio
@@ -196,7 +198,7 @@ async def botbio(event):
     await safe_reply(event, f"Bot bio set to: {bio}")
 
 
-@client.on(events.NewMessage(pattern=r"^\.botpic$"))
+@client.on(events.NewMessage(pattern=r"^\.botpic$", outgoing=True))
 async def botpic(event):
     reply = await event.get_reply_message()
     if not reply or not reply.media:
@@ -213,14 +215,14 @@ async def botpic(event):
         await safe_reply(event, f"Botpic failed: {e}")
 
 
-@client.on(events.NewMessage(pattern=r"^\.botpic\s+clear$"))
+@client.on(events.NewMessage(pattern=r"^\.botpic\s+clear$", outgoing=True))
 async def botpic_clear(event):
     SETTINGS["pic_b64"] = ""
     save_settings(SETTINGS)
     await safe_reply(event, "Menu picture cleared.")
 
 
-@client.on(events.NewMessage(pattern=r"^\.botmusic$"))
+@client.on(events.NewMessage(pattern=r"^\.botmusic$", outgoing=True))
 async def botmusic(event):
     reply = await event.get_reply_message()
     if not reply or not reply.media:
@@ -245,7 +247,7 @@ async def botmusic(event):
         await safe_reply(event, f"Botmusic failed: {e}")
 
 
-@client.on(events.NewMessage(pattern=r"^\.botmusic\s+clear$"))
+@client.on(events.NewMessage(pattern=r"^\.botmusic\s+clear$", outgoing=True))
 async def botmusic_clear(event):
     SETTINGS["music_b64"] = ""
     save_settings(SETTINGS)
@@ -253,7 +255,7 @@ async def botmusic_clear(event):
 
 
 # ================= PING / PIN =================
-@client.on(events.NewMessage(pattern=r"^\.ping$"))
+@client.on(events.NewMessage(pattern=r"^\.ping$", outgoing=True))
 async def ping(event):
     start = time.time()
     msg = await safe_reply(event, "Pinging...")
@@ -266,7 +268,7 @@ async def ping(event):
         pass
 
 
-@client.on(events.NewMessage(pattern=r"^\.pin$"))
+@client.on(events.NewMessage(pattern=r"^\.pin$", outgoing=True))
 async def pin(event):
     reply = await event.get_reply_message()
     if not reply:
@@ -279,7 +281,7 @@ async def pin(event):
 
 
 # ================= .VV =================
-@client.on(events.NewMessage(pattern=r"^\.vv$"))
+@client.on(events.NewMessage(pattern=r"^\.vv$", outgoing=True))
 async def view_once(event):
     reply = await event.get_reply_message()
     if not reply:
@@ -305,7 +307,7 @@ async def view_once(event):
 
 
 # ================= AUTOVIEW =================
-@client.on(events.NewMessage(pattern=r"^\.autoview\s+on$"))
+@client.on(events.NewMessage(pattern=r"^\.autoview\s+on$", outgoing=True))
 async def autoview_on(event):
     me = await client.get_me()
     if event.chat_id == me.id:
@@ -316,7 +318,7 @@ async def autoview_on(event):
         await safe_reply(event, f"Autoview ON (local). chat_id: {event.chat_id}")
 
 
-@client.on(events.NewMessage(pattern=r"^\.autoview\s+off$"))
+@client.on(events.NewMessage(pattern=r"^\.autoview\s+off$", outgoing=True))
 async def autoview_off(event):
     me = await client.get_me()
     if event.chat_id == me.id:
@@ -365,19 +367,19 @@ async def autoview_listener(event):
 
 
 # ================= DELSPAM =================
-@client.on(events.NewMessage(pattern=r"^\.delspam\s+on$"))
+@client.on(events.NewMessage(pattern=r"^\.delspam\s+on$", outgoing=True))
 async def delspam_on(event):
     DELSPAM[event.chat_id] = True
     await safe_reply(event, "Delspam ON — others' messages will be deleted until .delspam off.")
 
 
-@client.on(events.NewMessage(pattern=r"^\.delspam\s+off$"))
+@client.on(events.NewMessage(pattern=r"^\.delspam\s+off$", outgoing=True))
 async def delspam_off(event):
     DELSPAM.pop(event.chat_id, None)
     await safe_reply(event, "Delspam OFF.")
 
 
-@client.on(events.NewMessage(pattern=r"^\.delspam$"))
+@client.on(events.NewMessage(pattern=r"^\.delspam$", outgoing=True))
 async def delspam_reply(event):
     reply = await event.get_reply_message()
     if not reply:
@@ -416,45 +418,36 @@ def _write_cookie_file():
         content = YT_COOKIES.replace("\\n", "\n")
         with open(path, "w", encoding="utf-8", newline="\n") as f:
             f.write(content)
-        logger.info("cookies env written: %d bytes", len(content))
         return path
     if os.path.exists(COOKIES_FILE):
-        logger.info("cookies file exists: %s", COOKIES_FILE)
         return COOKIES_FILE
-    logger.warning("no cookies found")
     return None
 
 
-def _yt_search_and_mp3(query: str, out_path: str):
+def _find_mp3(work_dir: str):
+    for name in os.listdir(work_dir):
+        if name.endswith(".mp3"):
+            return os.path.join(work_dir, name)
+    return None
+
+
+def _yt_search_and_mp3(query: str, work_dir: str):
     import yt_dlp
 
     cookie_path = _write_cookie_file()
+    outtmpl = os.path.join(work_dir, "audio.%(ext)s")
 
-    user_agent = (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/131.0.0.0 Safari/537.36"
-    )
-
-    def build_opts(fmt: str, client_name: str, use_cookies: bool):
+    def build_opts(use_cookies: bool):
         opts = {
-            "outtmpl": out_path.replace(".mp3", ".%(ext)s"),
+            "outtmpl": outtmpl,
             "quiet": True,
             "no_warnings": True,
             "noplaylist": True,
             "default_search": "ytsearch1",
-            "format": fmt,
+            "format": "bestaudio/best",
             "retries": 3,
             "fragment_retries": 3,
-            "geo_bypass": True,
-            "nocheckcertificate": True,
-            "http_headers": {"User-Agent": user_agent},
-            "extractor_args": {
-                "youtube": {
-                    "player_client": [client_name],
-                    "formats": ["missing_pot"],
-                }
-            },
+            "js_runtimes": {"deno": {}, "node": {}},
             "postprocessors": [
                 {
                     "key": "FFmpegExtractAudio",
@@ -467,78 +460,61 @@ def _yt_search_and_mp3(query: str, out_path: str):
             opts["cookiefile"] = cookie_path
         return opts
 
-    attempts = [
-        ("bestaudio[ext=m4a]/bestaudio/best", "web_safari", True),
-        ("bestaudio[ext=m4a]/bestaudio/best", "mweb", True),
-        ("bestaudio[ext=m4a]/bestaudio/best", "web", True),
-        ("bestaudio[ext=m4a]/bestaudio/best", "android", True),
-        ("bestaudio/best", "ios", True),
-        ("bestaudio/best", "tv", True),
-        ("bestaudio/best", "android_vr", True),
-    ]
+    attempts = [False]
+    if cookie_path:
+        attempts.append(True)
 
     last_err = None
-    for fmt, client_name, use_cookies in attempts:
+    for use_cookies in attempts:
         try:
-            opts = build_opts(fmt, client_name, use_cookies)
+            opts = build_opts(use_cookies)
             with yt_dlp.YoutubeDL(opts) as ydl:
                 info = ydl.extract_info(f"ytsearch1:{query}", download=True)
                 if not info:
-                    raise RuntimeError("No result")
+                    raise RuntimeError("No search result")
                 entry = info.get("entries", [info])[0]
-                return entry.get("title", query)
+                title = entry.get("title", query)
+            mp3 = _find_mp3(work_dir)
+            if not mp3:
+                raise RuntimeError("MP3 not produced by ffmpeg")
+            return title, mp3
         except Exception as e:
             last_err = e
-            logger.warning("play attempt failed [%s | cookies=%s]: %s", client_name, use_cookies, e)
+            logger.warning("play attempt failed [cookies=%s]: %s", use_cookies, e)
 
     raise RuntimeError(f"All attempts failed: {last_err}")
 
 
-@client.on(events.NewMessage(pattern=r"^\.play\s+(.+)$"))
+@client.on(events.NewMessage(pattern=r"^\.play\s+(.+)$", outgoing=True))
 async def play(event):
     query = event.pattern_match.group(1).strip()
     if not query:
         return await safe_reply(event, "Usage: .play <song name>")
 
     msg = await safe_reply(event, f"Searching YouTube: {query}...")
-    out_path = "/tmp/play_out.mp3"
+    work_dir = tempfile.mkdtemp(prefix="play_")
 
     try:
-        if os.path.exists(out_path):
-            os.remove(out_path)
-
-        title = await asyncio.to_thread(_yt_search_and_mp3, query, out_path)
-
-        if not os.path.exists(out_path):
-            for f in os.listdir("/tmp"):
-                if f.startswith("play_out") and f.endswith(".mp3"):
-                    out_path = f"/tmp/{f}"
-                    break
-
-        if not os.path.exists(out_path):
-            if msg:
-                await msg.edit("MP3 not produced.")
-            return
+        title, mp3_path = await asyncio.to_thread(_yt_search_and_mp3, query, work_dir)
 
         if msg:
-            await msg.edit(f"Sending: {title}")
+            await msg.edit(f"Uploading: {title}")
 
-        with open(out_path, "rb") as f:
-            buf = io.BytesIO(f.read())
-        buf.seek(0)
-        buf.name = f"{title[:50]}.mp3"
-
-        await event.reply(file=buf, caption=f"🎵 {title}")
-
-        try:
-            os.remove(out_path)
-        except Exception:
-            pass
+        await client.send_file(
+            event.chat_id,
+            mp3_path,
+            caption=f"🎵 {title}",
+            reply_to=event.id,
+        )
 
     except Exception as e:
         logger.exception("play failed")
         if msg:
             await msg.edit(f"Play failed: {e}")
+        else:
+            await safe_reply(event, f"Play failed: {e}")
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
 
 
 async def main():
