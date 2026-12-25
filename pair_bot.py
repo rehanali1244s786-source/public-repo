@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Pair bot — links a Telegram account via QR image or tg:// link."""
+"""Pair bot — QR login. Auto-sends session on scan (no /done needed)."""
+import asyncio
 import io
 import logging
 import os
@@ -37,11 +38,51 @@ def owner_only(fn):
     return wrapper
 
 
+async def finish_login(update, user_id, client):
+    """Save session and send plain text."""
+    session = client.session.save()
+    try:
+        await client.disconnect()
+    except Exception:
+        pass
+    PENDING.pop(user_id, None)
+    # plain text — no parse_mode, cannot fail on special chars
+    await update.message.reply_text(
+        "Linked.\n\nYour .session string:\n"
+        f"{session}\n\n"
+        "Paste it into Railway SESSION_STRING variable."
+    )
+    logger.info("Session sent for user %s", user_id)
+
+
+async def wait_qr_bg(update, user_id, client, qr_login):
+    """Background waiter — auto-sends session as soon as scan completes."""
+    try:
+        await qr_login.wait(timeout=120)
+    except SessionPasswordNeededError:
+        data = PENDING.get(user_id)
+        if data:
+            data["needs_password"] = True
+        await update.message.reply_text(
+            "2FA is on. Send /password <your_password>"
+        )
+        return
+    except asyncio.TimeoutError:
+        logger.warning("QR wait timeout for %s", user_id)
+        return
+    except Exception as e:
+        logger.exception("QR wait failed")
+        await update.message.reply_text(f"QR login failed: {e}")
+        return
+    logger.info("QR scanned for %s — sending session", user_id)
+    await finish_login(update, user_id, client)
+
+
 @owner_only
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
         "Send /qr to link your Telegram account.\n"
-        "You'll get a QR image + a tap link."
+        "The session string is sent automatically once you approve."
     )
 
 
@@ -61,9 +102,12 @@ async def qr(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     qr_login = await client.qr_login()
     url = qr_login.url
 
-    PENDING[user_id] = {"client": client, "qr": qr_login, "created": time.time()}
+    PENDING[user_id] = {
+        "client": client,
+        "qr": qr_login,
+        "created": time.time(),
+    }
 
-    # build QR image in memory
     img = qrcode.make(url)
     buf = io.BytesIO()
     img.save(buf, format="PNG")
@@ -74,12 +118,14 @@ async def qr(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         photo=buf,
         caption=(
             "Scan this QR in Telegram → Settings → Devices → Link Desktop Device.\n\n"
-            "Or tap the link below on your phone:\n"
+            "Or tap this link on your phone:\n"
             f"{url}\n\n"
-            "Then send /done once approved."
+            "Session is sent automatically after you approve."
         ),
-        parse_mode="Markdown",
     )
+
+    # start background waiter immediately
+    asyncio.create_task(wait_qr_bg(update, user_id, client, qr_login))
 
 
 @owner_only
@@ -91,29 +137,15 @@ async def done(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
 
     client = data["client"]
-    qr_login = data["qr"]
-
     try:
-        await qr_login.wait(timeout=120)
-    except SessionPasswordNeededError:
-        await update.message.reply_text("2FA is on. Send /password <your_password>")
-        data["needs_password"] = True
-        return
+        if await client.is_user_authorized():
+            await finish_login(update, user_id, client)
+            return
     except Exception as e:
-        await update.message.reply_text(f"QR login failed: {e}")
-        return
-
-    session = client.session.save()
-    try:
-        await client.disconnect()
-    except Exception:
-        pass
-    PENDING.pop(user_id, None)
+        logger.exception("is_user_authorized failed")
 
     await update.message.reply_text(
-        "Linked.\n\nYour .session string:\n"
-        f"`{session}`\n\nPaste into SESSION_STRING in Railway.",
-        parse_mode="Markdown",
+        "Not authorized yet. Scan the QR, then send /done again."
     )
 
 
@@ -132,17 +164,7 @@ async def password(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     except Exception as e:
         await update.message.reply_text(f"2FA error: {e}")
         return
-    session = data["client"].session.save()
-    try:
-        await data["client"].disconnect()
-    except Exception:
-        pass
-    PENDING.pop(user_id, None)
-    await update.message.reply_text(
-        "Linked.\n\nYour .session string:\n"
-        f"`{session}`\n\nPaste into SESSION_STRING in Railway.",
-        parse_mode="Markdown",
-    )
+    await finish_login(update, user_id, data["client"])
 
 
 def main() -> None:
@@ -151,7 +173,7 @@ def main() -> None:
     app.add_handler(CommandHandler("qr", qr))
     app.add_handler(CommandHandler("done", done))
     app.add_handler(CommandHandler("password", password))
-    logger.info("Pair bot starting (QR image mode)...")
+    logger.info("Pair bot starting (QR auto-session mode)...")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
