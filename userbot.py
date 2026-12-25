@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ABDUL MD [dock] userbot — fancy menu, autoview, delspam, yt-dlp with cookies."""
+"""ABDUL MD [dock] userbot — fancy menu, autoview, delspam, yt-dlp latest + missing_pot."""
 import asyncio
 import base64
 import io
@@ -430,14 +430,6 @@ def _yt_search_and_mp3(query: str, out_path: str):
 
     cookie_path = _write_cookie_file()
 
-    if cookie_path and os.path.exists(cookie_path):
-        try:
-            with open(cookie_path, "r", encoding="utf-8", errors="ignore") as f:
-                head = f.read(300)
-            logger.info("cookie head: %s", head.replace("\n", " | ")[:200])
-        except Exception:
-            pass
-
     user_agent = (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
         "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -460,6 +452,7 @@ def _yt_search_and_mp3(query: str, out_path: str):
             "extractor_args": {
                 "youtube": {
                     "player_client": [client_name],
+                    "formats": ["missing_pot"],
                 }
             },
             "postprocessors": [
@@ -475,12 +468,13 @@ def _yt_search_and_mp3(query: str, out_path: str):
         return opts
 
     attempts = [
+        ("bestaudio[ext=m4a]/bestaudio/best", "web_safari", True),
         ("bestaudio[ext=m4a]/bestaudio/best", "mweb", True),
         ("bestaudio[ext=m4a]/bestaudio/best", "web", True),
         ("bestaudio[ext=m4a]/bestaudio/best", "android", True),
         ("bestaudio/best", "ios", True),
+        ("bestaudio/best", "tv", True),
         ("bestaudio/best", "android_vr", True),
-        ("bestaudio/best", "tv_embedded", False),
     ]
 
     last_err = None
