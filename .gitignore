@@ -3,5 +3,7 @@
 *.session-journal
 __pycache__/
 *.pyc
-*.db
 vv_*
+settings.json
+cookies.txt
+www.youtube.com_cookies.txt
