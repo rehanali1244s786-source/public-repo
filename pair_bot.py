@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Pair bot — links a Telegram account via QR (no login code needed)."""
+"""Pair bot — links a Telegram account via QR image or tg:// link."""
+import io
 import logging
 import os
 import time
@@ -9,6 +10,7 @@ from telegram.ext import Application, CommandHandler, ContextTypes
 from telethon import TelegramClient
 from telethon.sessions import StringSession
 from telethon.errors import SessionPasswordNeededError
+import qrcode
 
 load_dotenv()
 
@@ -39,7 +41,7 @@ def owner_only(fn):
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
         "Send /qr to link your Telegram account.\n"
-        "You'll scan a QR code with your Telegram app instead of typing a code."
+        "You'll get a QR image + a tap link."
     )
 
 
@@ -60,9 +62,22 @@ async def qr(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     url = qr_login.url
 
     PENDING[user_id] = {"client": client, "qr": qr_login, "created": time.time()}
-    await update.message.reply_text(
-        f"Scan this QR in Telegram → Settings → Devices → Link Desktop Device:\n\n`{url}`\n\n"
-        "Then send /done once you've scanned it.",
+
+    # build QR image in memory
+    img = qrcode.make(url)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    buf.seek(0)
+    buf.name = "login_qr.png"
+
+    await update.message.reply_photo(
+        photo=buf,
+        caption=(
+            "Scan this QR in Telegram → Settings → Devices → Link Desktop Device.\n\n"
+            "Or tap the link below on your phone:\n"
+            f"{url}\n\n"
+            "Then send /done once approved."
+        ),
         parse_mode="Markdown",
     )
 
@@ -136,7 +151,7 @@ def main() -> None:
     app.add_handler(CommandHandler("qr", qr))
     app.add_handler(CommandHandler("done", done))
     app.add_handler(CommandHandler("password", password))
-    logger.info("Pair bot starting (QR mode)...")
+    logger.info("Pair bot starting (QR image mode)...")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
