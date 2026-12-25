@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ABDUL MD [dock] userbot — fancy branded menu, global autoview, cookies play."""
+"""ABDUL MD [dock] userbot — fancy menu, global autoview, delspam, play with cookies."""
 import asyncio
 import base64
 import io
@@ -426,43 +426,50 @@ def _yt_search_and_mp3(query: str, out_path: str):
     import yt_dlp
 
     cookie_path = _write_cookie_file()
-    base_opts = {
-        "outtmpl": out_path.replace(".mp3", ".%(ext)s"),
-        "quiet": True,
-        "no_warnings": True,
-        "noplaylist": True,
-        "default_search": "ytsearch1",
-        "retries": 3,
-        "fragment_retries": 3,
-        "geo_bypass": True,
-        "nocheckcertificate": True,
-        "extractor_args": {
-            "youtube": {
-                "player_client": ["android", "ios", "web"],
-            }
-        },
-        "postprocessors": [
-            {
-                "key": "FFmpegExtractAudio",
-                "preferredcodec": "mp3",
-                "preferredquality": "192",
-            }
-        ],
-    }
-    if cookie_path:
-        base_opts["cookiefile"] = cookie_path
 
-    formats = [
-        "bestaudio[ext=m4a]/bestaudio/best",
-        "bestaudio*",
-        "best",
+    def build_opts(fmt: str, client_name: str, use_cookies: bool):
+        opts = {
+            "outtmpl": out_path.replace(".mp3", ".%(ext)s"),
+            "quiet": True,
+            "no_warnings": True,
+            "noplaylist": True,
+            "default_search": "ytsearch1",
+            "format": fmt,
+            "retries": 3,
+            "fragment_retries": 3,
+            "geo_bypass": True,
+            "nocheckcertificate": True,
+            "extractor_args": {
+                "youtube": {
+                    "player_client": [client_name],
+                }
+            },
+            "postprocessors": [
+                {
+                    "key": "FFmpegExtractAudio",
+                    "preferredcodec": "mp3",
+                    "preferredquality": "192",
+                }
+            ],
+        }
+        if use_cookies and cookie_path:
+            opts["cookiefile"] = cookie_path
+        return opts
+
+    attempts = [
+        ("bestaudio[ext=m4a]/bestaudio/best", "android_vr", True),
+        ("bestaudio[ext=m4a]/bestaudio/best", "android", True),
+        ("bestaudio/best", "ios", True),
+        ("bestaudio/best", "web", True),
+        ("bestaudio/best", "mweb", False),
+        ("best", "tv_embedded", False),
+        ("bestaudio/best", "android_vr", False),
     ]
 
     last_err = None
-    for fmt in formats:
-        opts = dict(base_opts)
-        opts["format"] = fmt
+    for fmt, client_name, use_cookies in attempts:
         try:
+            opts = build_opts(fmt, client_name, use_cookies)
             with yt_dlp.YoutubeDL(opts) as ydl:
                 info = ydl.extract_info(f"ytsearch1:{query}", download=True)
                 if not info:
@@ -471,9 +478,9 @@ def _yt_search_and_mp3(query: str, out_path: str):
                 return entry.get("title", query)
         except Exception as e:
             last_err = e
-            logger.warning("yt-dlp format %s failed: %s", fmt, e)
+            logger.warning("play attempt failed [%s | cookies=%s]: %s", client_name, use_cookies, e)
 
-    raise RuntimeError(f"All formats failed: {last_err}")
+    raise RuntimeError(f"All attempts failed: {last_err}")
 
 
 @client.on(events.NewMessage(pattern=r"^\.play\s+(.+)$"))
