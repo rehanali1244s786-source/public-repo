@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Telegram MD userbot — 6 clean commands, YouTube cookie play, chat autoview."""
+"""Telegram MD userbot — .delspam stays ON until .delspam off."""
 import asyncio
 import io
 import logging
@@ -26,7 +26,8 @@ logger = logging.getLogger(__name__)
 
 client = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH)
 
-AUTOVIEW = {}  # chat_id -> True
+AUTOVIEW = {}
+DELSPAM = {}
 
 
 def _buf_name(reply):
@@ -63,14 +64,17 @@ async def menu(event):
         "├─ .ping — latency check\n"
         "├─ .pin — pin replied message\n"
         "├─ .vv — grab view-once media\n"
-        "├─ .autoview on — auto-grab view-once in chat\n"
-        "├─ .autoview off — disable auto-grab\n"
-        "├─ .play <song> — YouTube search → MP3 (cookies)\n"
-        "╰─ prefix: . | total: 6 commands"
+        "├─ .autoview on / off — auto-grab view-once\n"
+        "├─ .play <song> — YouTube → MP3 (cookies)\n"
+        "├─ .delspam — reply: delete that message\n"
+        "├─ .delspam on — continuously delete other users' messages\n"
+        "├─ .delspam off — stop deleting\n"
+        "╰─ prefix: . | total: 7 commands"
     )
     await safe_reply(event, text, parse_mode="md")
 
 
+# ================= PING =================
 @client.on(events.NewMessage(pattern=r"^\.ping$"))
 async def ping(event):
     start = time.time()
@@ -84,6 +88,7 @@ async def ping(event):
         pass
 
 
+# ================= PIN =================
 @client.on(events.NewMessage(pattern=r"^\.pin$"))
 async def pin(event):
     reply = await event.get_reply_message()
@@ -116,51 +121,105 @@ async def view_once(event):
             data,
             caption="Saved view-once",
             force_document=False,
+            reply_to=reply.id,
         )
     except Exception as e:
         await safe_reply(event, f"Couldn't save: {e}")
 
 
-# ================= .AUTOVIEW ON/OFF =================
+# ================= AUTOVIEW =================
 @client.on(events.NewMessage(pattern=r"^\.autoview\s+on$"))
 async def autoview_on(event):
     AUTOVIEW[event.chat_id] = True
-    await safe_reply(event, "Autoview ON for this chat.")
+    await safe_reply(event, f"Autoview ON.\nchat_id: `{event.chat_id}`", parse_mode="md")
 
 
 @client.on(events.NewMessage(pattern=r"^\.autoview\s+off$"))
 async def autoview_off(event):
     AUTOVIEW.pop(event.chat_id, None)
-    await safe_reply(event, "Autoview OFF for this chat.")
+    await safe_reply(event, "Autoview OFF.")
 
 
 @client.on(events.NewMessage())
 async def autoview_listener(event):
     if not AUTOVIEW.get(event.chat_id):
         return
+    try:
+        me = await client.get_me()
+        if event.chat_id == me.id:
+            return
+    except Exception:
+        pass
+
     ttl = getattr(event.media, "ttl_seconds", None) if event.media else None
     if not ttl:
         return
+
     try:
         data = await client.download_media(event.media, file=io.BytesIO())
         if not data:
             return
         data.seek(0)
         data.name = _buf_name(event)
-        # reply in the SAME chat where view-once arrived
         await client.send_file(
             event.chat_id,
             data,
             caption="Auto-saved view-once",
             force_document=False,
+            reply_to=event.id,
         )
     except Exception as e:
         logger.exception("autoview failed: %s", e)
 
 
-# ================= .PLAY (YouTube + cookies) =================
+# ================= DELSPAM (STAYS ON UNTIL OFF) =================
+@client.on(events.NewMessage(pattern=r"^\.delspam\s+on$"))
+async def delspam_on(event):
+    DELSPAM[event.chat_id] = True
+    await safe_reply(
+        event,
+        "Delspam ON — every message from other users will be deleted until .delspam off.",
+    )
+
+
+@client.on(events.NewMessage(pattern=r"^\.delspam\s+off$"))
+async def delspam_off(event):
+    DELSPAM.pop(event.chat_id, None)
+    await safe_reply(event, "Delspam OFF.")
+
+
+@client.on(events.NewMessage(pattern=r"^\.delspam$"))
+async def delspam_reply(event):
+    reply = await event.get_reply_message()
+    if not reply:
+        return await safe_reply(event, "Reply to a message with .delspam")
+    try:
+        await client.delete_messages(event.chat_id, [reply.id])
+        await safe_reply(event, "Deleted for everyone.")
+    except Exception as e:
+        await safe_reply(event, f"Delete failed (need admin): {e}")
+
+
+@client.on(events.NewMessage())
+async def delspam_listener(event):
+    if not DELSPAM.get(event.chat_id):
+        return
+    if event.out:
+        return
+    try:
+        me = await client.get_me()
+        if event.sender_id == me.id:
+            return
+    except Exception:
+        pass
+    try:
+        await client.delete_messages(event.chat_id, [event.id])
+    except Exception as e:
+        logger.exception("delspam failed: %s", e)
+
+
+# ================= PLAY =================
 def _write_cookie_file():
-    """If YT_COOKIES env is set, write to temp file; else use cookies.txt."""
     if YT_COOKIES:
         path = "/tmp/yt_cookies.txt"
         with open(path, "w", encoding="utf-8") as f:
@@ -172,7 +231,6 @@ def _write_cookie_file():
 
 
 def _yt_search_and_mp3(query: str, out_path: str):
-    """Search YouTube and download best audio to mp3 using yt-dlp."""
     import yt_dlp
 
     cookie_path = _write_cookie_file()
@@ -208,35 +266,42 @@ async def play(event):
     query = event.pattern_match.group(1).strip()
     if not query:
         return await safe_reply(event, "Usage: .play <song name>")
+
     msg = await safe_reply(event, f"Searching YouTube: {query}...")
     out_path = "/tmp/play_out.mp3"
+
     try:
-        # remove stale file
         if os.path.exists(out_path):
             os.remove(out_path)
-        # run blocking yt-dlp in thread so bot stays responsive
+
         title = await asyncio.to_thread(_yt_search_and_mp3, query, out_path)
+
         if not os.path.exists(out_path):
-            # yt-dlp may output without extension if postprocessor failed
             for f in os.listdir("/tmp"):
                 if f.startswith("play_out") and f.endswith(".mp3"):
                     out_path = f"/tmp/{f}"
                     break
+
         if not os.path.exists(out_path):
             if msg:
                 await msg.edit("MP3 not produced.")
             return
+
         if msg:
             await msg.edit(f"Sending: {title}")
+
         with open(out_path, "rb") as f:
             buf = io.BytesIO(f.read())
         buf.seek(0)
         buf.name = f"{title[:50]}.mp3"
+
         await event.reply(file=buf, caption=f"🎵 {title}")
+
         try:
             os.remove(out_path)
         except Exception:
             pass
+
     except Exception as e:
         logger.exception("play failed")
         if msg:
