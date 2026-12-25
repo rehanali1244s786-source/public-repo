@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Railway entrypoint. Runs pair bot until session is valid, then userbot."""
+"""Railway entrypoint. Pair bot runs in its own process; userbot in main."""
 import logging
 import os
-import threading
+import subprocess
+import sys
 from dotenv import load_dotenv
 from telethon.sessions import StringSession
 
@@ -29,27 +30,15 @@ def session_is_valid(s: str) -> bool:
 
 def main():
     if not session_is_valid(SESSION_STRING):
-        logger.warning(
-            "SESSION_STRING missing or invalid — pair bot only. "
-            "Pair first, then set SESSION_STRING in Railway Variables."
-        )
+        logger.warning("SESSION_STRING missing or invalid — pair bot only.")
         import pair_bot
         pair_bot.main()
         return
 
     logger.info("Valid session found. Starting pair bot + userbot.")
-    import pair_bot
+    subprocess.Popen([sys.executable, "pair_bot.py"])
+
     import userbot
-
-    def run_pair():
-        try:
-            pair_bot.main()
-        except Exception:
-            logger.exception("pair bot crashed")
-
-    t = threading.Thread(target=run_pair, daemon=True)
-    t.start()
-
     userbot.client.loop.run_until_complete(userbot.main())
 
 
