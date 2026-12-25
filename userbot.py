@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ABDUL MD [dock] userbot — fancy menu, global autoview, delspam, play with cookies."""
+"""ABDUL MD [dock] userbot — fancy menu, autoview, delspam, yt-dlp with cookies."""
 import asyncio
 import base64
 import io
@@ -414,11 +414,14 @@ def _write_cookie_file():
     if YT_COOKIES:
         path = "/tmp/yt_cookies.txt"
         content = YT_COOKIES.replace("\\n", "\n")
-        with open(path, "w", encoding="utf-8") as f:
+        with open(path, "w", encoding="utf-8", newline="\n") as f:
             f.write(content)
+        logger.info("cookies env written: %d bytes", len(content))
         return path
     if os.path.exists(COOKIES_FILE):
+        logger.info("cookies file exists: %s", COOKIES_FILE)
         return COOKIES_FILE
+    logger.warning("no cookies found")
     return None
 
 
@@ -426,6 +429,20 @@ def _yt_search_and_mp3(query: str, out_path: str):
     import yt_dlp
 
     cookie_path = _write_cookie_file()
+
+    if cookie_path and os.path.exists(cookie_path):
+        try:
+            with open(cookie_path, "r", encoding="utf-8", errors="ignore") as f:
+                head = f.read(300)
+            logger.info("cookie head: %s", head.replace("\n", " | ")[:200])
+        except Exception:
+            pass
+
+    user_agent = (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/131.0.0.0 Safari/537.36"
+    )
 
     def build_opts(fmt: str, client_name: str, use_cookies: bool):
         opts = {
@@ -439,6 +456,7 @@ def _yt_search_and_mp3(query: str, out_path: str):
             "fragment_retries": 3,
             "geo_bypass": True,
             "nocheckcertificate": True,
+            "http_headers": {"User-Agent": user_agent},
             "extractor_args": {
                 "youtube": {
                     "player_client": [client_name],
@@ -457,13 +475,12 @@ def _yt_search_and_mp3(query: str, out_path: str):
         return opts
 
     attempts = [
-        ("bestaudio[ext=m4a]/bestaudio/best", "android_vr", True),
+        ("bestaudio[ext=m4a]/bestaudio/best", "mweb", True),
+        ("bestaudio[ext=m4a]/bestaudio/best", "web", True),
         ("bestaudio[ext=m4a]/bestaudio/best", "android", True),
         ("bestaudio/best", "ios", True),
-        ("bestaudio/best", "web", True),
-        ("bestaudio/best", "mweb", False),
-        ("best", "tv_embedded", False),
-        ("bestaudio/best", "android_vr", False),
+        ("bestaudio/best", "android_vr", True),
+        ("bestaudio/best", "tv_embedded", False),
     ]
 
     last_err = None
