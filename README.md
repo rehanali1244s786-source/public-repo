@@ -36,3 +36,12 @@ The Railway and Nixpacks start command uses `/opt/venv/bin/python start.py`. The
 ## Offline checks
 
 Run `python -m unittest -v` and `python -m pip check`. Tests use simulated Telegram and YouTube responses. The audio test converts a generated tone to MP3 when FFmpeg and ffprobe are on PATH.
+
+## View commands
+
+- Reply with `.vv` to request a copy in the same chat. Missing, expired or protected attachments are skipped.
+- Send `.autoview` or `.autoview status` to check the current state and destination.
+- In a regular chat, `.autoview on` enables automatic replies to incoming view-once media in that chat. Use only with the sender's permission. `.autoview off` excludes that chat even when global mode is on.
+- In Saved Messages, `.autoview on` enables global mode with Saved Messages as the destination. `.autoview off` there clears every chat setting and stops automatic replies everywhere.
+
+Autoview starts off after each restart. Both commands depend on media still being available to Telegram.

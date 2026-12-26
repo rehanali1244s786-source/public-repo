@@ -123,7 +123,7 @@ def menu_text():
         "╰────────────\n\n"
         "╭─『 🛠 TOOLS 』\n"
         "│ ◦ .vv — View-once grabber\n"
-        "│ ◦ .autoview on/off — Auto save\n"
+        "│ ◦ .autoview [on/off] — Status or toggle\n"
         "│ ◦ .play <song> — YT → MP3\n"
         "│ ◦ .delspam on/off — Auto delete\n"
         "│ ◦ .delspam (reply) — Delete msg\n"
@@ -278,18 +278,30 @@ async def pin(event):
 
 
 # ================= .VV =================
-@events.register(events.NewMessage(pattern=r"^\.vv$", outgoing=True))
+def media_issue(message):
+    if not message or not message.media:
+        return "Media missing or expired."
+    if getattr(message, "noforwards", False):
+        return "This media is protected."
+    if not getattr(message.media, "ttl_seconds", None):
+        return "Reply to a view-once photo or video."
+    if not (message.photo or message.document):
+        return "Media missing or expired."
+    return None
+
+
+@events.register(events.NewMessage(pattern=r"(?i)^\.vv\s*$", outgoing=True))
 async def view_once(event):
-    reply = await event.get_reply_message()
-    if not reply:
-        return await safe_reply(event, "Reply to a view-once media with .vv")
-    ttl = getattr(reply.media, "ttl_seconds", None) if reply.media else None
-    if not ttl:
-        return await safe_reply(event, "That's not view-once media.")
     try:
+        reply = await event.get_reply_message()
+        if not reply:
+            return await safe_reply(event, "Reply to view-once media with .vv")
+        issue = media_issue(reply)
+        if issue:
+            return await safe_reply(event, issue)
         data = await event.client.download_media(reply.media, file=io.BytesIO())
-        if not data:
-            return await safe_reply(event, "Download returned nothing.")
+        if not data or not data.getbuffer().nbytes:
+            return await safe_reply(event, "Media unavailable or expired.")
         data.seek(0)
         data.name = _buf_name(reply)
         await event.client.send_file(
@@ -300,47 +312,60 @@ async def view_once(event):
             reply_to=reply.id,
         )
     except MESSAGE_ERRORS:
-        await safe_reply(event, "Could not save this media.")
+        await safe_reply(event, "Could not access or send this media.")
 
 
 # ================= AUTOVIEW =================
-@events.register(events.NewMessage(pattern=r"^\.autoview\s+on$", outgoing=True))
-async def autoview_on(event):
-    me = await event.client.get_me()
-    if event.chat_id == me.id:
-        AUTOVIEW["global"] = True
-        await safe_reply(
-            event, "Global Autoview ON — every view-once goes to Saved Messages."
-        )
+def autoview_enabled(chat_id):
+    return AUTOVIEW.get(chat_id, AUTOVIEW.get("global", False))
+
+
+@events.register(
+    events.NewMessage(
+        pattern=r"(?i)^\.autoview(?:\s+(on|off|status))?\s*$", outgoing=True
+    )
+)
+async def autoview(event):
+    action = (event.pattern_match.group(1) or "status").lower()
+    try:
+        me = await event.client.get_me(input_peer=True)
+    except MESSAGE_ERRORS:
+        me = None
+    if not me or event.chat_id is None:
+        return await safe_reply(event, "Cannot identify the chat. No settings changed.")
+
+    if event.chat_id == me.user_id:
+        if action == "on":
+            AUTOVIEW["global"] = True
+        elif action == "off":
+            AUTOVIEW.clear()
+            return await safe_reply(event, "Autoview OFF for all chats.")
+        if AUTOVIEW.get("global"):
+            excluded = sum(not enabled for enabled in AUTOVIEW.values())
+            text = f"Global Autoview ON → Saved Messages. Excluded chats: {excluded}."
+        else:
+            text = f"Global Autoview OFF. Enabled chats: {len(AUTOVIEW)}."
     else:
-        AUTOVIEW[event.chat_id] = True
-        await safe_reply(event, f"Autoview ON (local). chat_id: {event.chat_id}")
+        if action == "on":
+            AUTOVIEW[event.chat_id] = True
+        elif action == "off":
+            if AUTOVIEW.get("global"):
+                AUTOVIEW[event.chat_id] = False
+            else:
+                AUTOVIEW.pop(event.chat_id, None)
+        if autoview_enabled(event.chat_id):
+            destination = "Saved Messages" if AUTOVIEW.get("global") else "this chat"
+            text = f"Autoview ON → {destination}."
+        else:
+            text = "Autoview OFF for this chat."
+    await safe_reply(event, text)
 
 
-@events.register(events.NewMessage(pattern=r"^\.autoview\s+off$", outgoing=True))
-async def autoview_off(event):
-    me = await event.client.get_me()
-    if event.chat_id == me.id:
-        AUTOVIEW.pop("global", None)
-        await safe_reply(event, "Global Autoview OFF.")
-    else:
-        AUTOVIEW.pop(event.chat_id, None)
-        await safe_reply(event, "Autoview OFF.")
-
-
-@events.register(events.NewMessage())
+@events.register(events.NewMessage(incoming=True))
 async def autoview_listener(event):
-    if not event.media:
+    if event.out or not autoview_enabled(event.chat_id) or media_issue(event):
         return
-    ttl = getattr(event.media, "ttl_seconds", None)
-    if not ttl:
-        return
-
-    is_global = bool(AUTOVIEW.get("global"))
-    is_local = bool(AUTOVIEW.get(event.chat_id))
-    if not is_global and not is_local:
-        return
-
+    is_global = AUTOVIEW.get("global", False)
     if is_global:
         target = "me"
         caption = f"Auto-saved view-once from chat {event.chat_id}"
@@ -350,7 +375,12 @@ async def autoview_listener(event):
 
     try:
         data = await event.client.download_media(event.media, file=io.BytesIO())
-        if not data:
+        if not data or not data.getbuffer().nbytes:
+            return
+        # A command may have disabled the chat or changed the destination mid-download.
+        if not autoview_enabled(event.chat_id) or is_global != AUTOVIEW.get(
+            "global", False
+        ):
             return
         data.seek(0)
         data.name = _buf_name(event)
@@ -360,8 +390,8 @@ async def autoview_listener(event):
             caption=caption,
             force_document=False,
         )
-    except MESSAGE_ERRORS:
-        logger.exception("autoview failed")
+    except MESSAGE_ERRORS as exc:
+        logger.warning("Autoview failed (%s)", type(exc).__name__)
 
 
 # ================= DELSPAM =================

@@ -1,6 +1,7 @@
 """Offline regression tests. Never connect to a Telegram account or YouTube."""
 
 import asyncio
+import io
 import os
 import shutil
 import subprocess
@@ -12,7 +13,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import yt_dlp
 from telegram.ext import Application
-from telethon import TelegramClient
+from telethon import TelegramClient, events
 from telethon.crypto import AuthKey
 from telethon.errors import SessionPasswordNeededError
 from telethon.sessions import StringSession
@@ -131,7 +132,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         client.run_until_disconnected = AsyncMock()
         await userbot.main(client)
         handlers = client.list_event_handlers()
-        self.assertEqual(len(handlers), 19)
+        self.assertEqual(len(handlers), 18)
         for fn, event in handlers:
             if not fn.__name__.endswith("_listener"):
                 self.assertTrue(event.outgoing)
@@ -296,3 +297,118 @@ class AudioTests(unittest.TestCase):
             title, audio = userbot._yt_search_and_mp3("tone", directory)
             self.assertEqual(title, "tone")
             self.assertGreater(Path(audio).stat().st_size, 0)
+
+
+class ViewCommandTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.enterContext(patch.object(userbot, "AUTOVIEW", {}))
+        self.client = AsyncMock()
+        self.client.get_me.return_value = Obj(user_id=1)
+        self.message = Obj(
+            client=self.client,
+            chat_id=2,
+            id=45,
+            out=False,
+            media=Obj(ttl_seconds=10),
+            photo=object(),
+            document=None,
+            noforwards=False,
+        )
+        self.command = Obj(
+            chat_id=2,
+            client=self.client,
+            reply=AsyncMock(),
+            get_reply_message=AsyncMock(return_value=self.message),
+        )
+
+    async def command_text(self, text, chat_id=2):
+        self.command.chat_id = chat_id
+        for handler in (userbot.view_once, userbot.autoview):
+            pattern = events.list(handler)[0].pattern
+            match = pattern(text)
+            if match:
+                self.command.pattern_match = match
+                await handler(self.command)
+                return self.command.reply.call_args.args[0]
+        self.fail(f"Unhandled command {text}")
+
+    async def test_status_does_not_enable(self):
+        self.assertIn("OFF", await self.command_text(".autoview"))
+        self.assertIn("OFF", await self.command_text(".AUTOVIEW status  "))
+        self.assertEqual(userbot.AUTOVIEW, {})
+
+    async def test_local_off_overrides_global(self):
+        await self.command_text(".autoview on", 1)
+        await self.command_text(".autoview off", 2)
+        self.assertIn("OFF", await self.command_text(".autoview", 2))
+        self.assertIn("ON", await self.command_text(".autoview", 3))
+        await userbot.autoview_listener(self.message)
+        self.client.download_media.assert_not_awaited()
+
+    async def test_global_off_stops_all_chats(self):
+        await self.command_text(".autoview on", 2)
+        await self.command_text(".autoview on", 1)
+        await self.command_text(".autoview off", 1)
+        self.assertIn("OFF", await self.command_text(".autoview", 2))
+        self.assertFalse(userbot.AUTOVIEW)
+
+    async def test_ignore_outgoing_and_protected_media(self):
+        await self.command_text(".autoview on")
+        self.message.out = True
+        await userbot.autoview_listener(self.message)
+        self.message.out = False
+        self.message.noforwards = True
+        await userbot.autoview_listener(self.message)
+        self.assertIn("protected", await self.command_text(".vv"))
+        self.client.download_media.assert_not_awaited()
+
+    async def test_no_reply_and_missing_media(self):
+        self.command.get_reply_message.return_value = None
+        self.assertIn("Reply", await self.command_text(".vv"))
+        self.command.get_reply_message.return_value = self.message
+        self.message.photo = None
+        self.assertIn("expired", await self.command_text(".VV "))
+        self.client.download_media.assert_not_awaited()
+
+    async def test_lookup_failure(self):
+        self.command.get_reply_message.side_effect = OSError("offline")
+        self.assertIn("Could not", await self.command_text(".vv"))
+        self.client.get_me.side_effect = OSError("offline")
+        self.assertIn("No settings changed", await self.command_text(".autoview on"))
+        self.assertFalse(userbot.AUTOVIEW)
+
+    async def test_no_empty_uploads(self):
+        self.client.download_media.return_value = io.BytesIO()
+        self.assertIn("unavailable", await self.command_text(".vv"))
+        await self.command_text(".autoview on")
+        await userbot.autoview_listener(self.message)
+        self.client.send_file.assert_not_awaited()
+
+    async def test_switch_off_during_download(self):
+        await self.command_text(".autoview on")
+
+        async def disable(*args, **kwargs):
+            await self.command_text(".autoview off")
+            return io.BytesIO(b"sample")
+
+        self.client.download_media.side_effect = disable
+        await userbot.autoview_listener(self.message)
+        self.client.send_file.assert_not_awaited()
+
+    async def test_manual_reply_stays_in_source_chat(self):
+        self.client.download_media.return_value = io.BytesIO(b"sample")
+        self.command.pattern_match = events.list(userbot.view_once)[0].pattern(".vv")
+        await userbot.view_once(self.command)
+        self.client.send_file.assert_awaited_once()
+        sent = self.client.send_file.await_args
+        self.assertEqual(sent.args[0], self.command.chat_id)
+        self.assertEqual(sent.kwargs["reply_to"], self.message.id)
+
+    async def test_auto_destination_tracks_mode(self):
+        self.client.download_media.return_value = io.BytesIO(b"sample")
+        for chat_id, target in [(2, 2), (1, "me")]:
+            await self.command_text(".autoview on", chat_id)
+            await userbot.autoview_listener(self.message)
+            self.client.send_file.assert_awaited_once()
+            self.assertEqual(self.client.send_file.await_args.args[0], target)
+            self.client.send_file.reset_mock()
