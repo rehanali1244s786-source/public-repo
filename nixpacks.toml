@@ -5,4 +5,4 @@ nixPkgs = ["python312", "ffmpeg", "deno", "nodejs"]
 cmds = ["python3 -m venv --copies /opt/venv && . /opt/venv/bin/activate && pip install -r requirements.txt"]
 
 [start]
-cmd = "python start.py"
+cmd = "/opt/venv/bin/python start.py"

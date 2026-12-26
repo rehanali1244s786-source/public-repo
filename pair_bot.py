@@ -1,156 +1,147 @@
-#!/usr/bin/env python3
-"""Pair bot — QR login. Auto-sends session on scan."""
+"""Private, owner-only pairing for an unconfigured worker."""
+
 import asyncio
 import io
 import logging
-import os
-import time
-from dotenv import load_dotenv
-from telegram import Update
-from telegram.ext import Application, CommandHandler, ContextTypes
-from telethon import TelegramClient
-from telethon.sessions import StringSession
-from telethon.errors import SessionPasswordNeededError
+from contextlib import suppress
+
 import qrcode
+from telegram.error import TelegramError
+from telegram.ext import Application, CommandHandler, filters
+from telethon import TelegramClient
+from telethon.errors import RPCError, SessionPasswordNeededError
+from telethon.sessions import StringSession
 
-load_dotenv()
+from config import SESSION_FILE, write_private
 
-BOT_TOKEN = os.getenv("BOT_TOKEN")
-API_ID = int(os.getenv("API_ID") or "2040")
-API_HASH = os.getenv("API_HASH") or "b18441a1ff607e10a989891a5462e627"
-OWNER_ID = int(os.getenv("OWNER_ID") or "0")
-
-logging.basicConfig(
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-    level=logging.INFO,
-)
 logger = logging.getLogger(__name__)
 
-PENDING = {}
 
-
-def owner_only(fn):
-    async def wrapper(update: Update, context: ContextTypes.DEFAULT_TYPE):
-        if OWNER_ID and update.effective_user.id != OWNER_ID:
-            await update.message.reply_text("Not authorized.")
-            return
-        return await fn(update, context)
-    return wrapper
-
-
-async def finish_login(update, user_id, client):
-    session = client.session.save()
+async def scan(message, owner, api_id, api_hash):
+    client = TelegramClient(StringSession(), api_id, api_hash)
+    photo = waiter = None
     try:
-        await client.disconnect()
-    except Exception:
-        pass
-    PENDING.pop(user_id, None)
-    await update.message.reply_text(
-        "Linked.\n\nYour .session string:\n"
-        f"{session}\n\nPaste into Railway SESSION_STRING."
-    )
-    logger.info("Session sent for user %s", user_id)
-
-
-async def wait_qr_bg(update, user_id, client, qr_login):
-    try:
-        await qr_login.wait(timeout=120)
-    except SessionPasswordNeededError:
-        data = PENDING.get(user_id)
-        if data:
-            data["needs_password"] = True
-        await update.message.reply_text("2FA is on. Send /password <password>")
-        return
-    except asyncio.TimeoutError:
-        return
-    except Exception as e:
-        logger.exception("QR wait failed")
-        await update.message.reply_text(f"QR login failed: {e}")
-        return
-    await finish_login(update, user_id, client)
-
-
-@owner_only
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await update.message.reply_text(
-        "Send /qr to link your Telegram account.\n"
-        "Session sends automatically after you approve."
-    )
-
-
-@owner_only
-async def qr(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    user_id = update.effective_user.id
-    old = PENDING.get(user_id)
-    if old and old.get("client"):
+        await client.connect()
+        login = await client.qr_login()
+        image = io.BytesIO()
+        qrcode.make(login.url).save(image, format="PNG")
+        image.seek(0)
+        # Start listening before the QR is visible. Telethon uses its actual expiry.
+        waiter = asyncio.create_task(login.wait())
+        await asyncio.sleep(0)
+        photo = await message.reply_photo(
+            photo=image,
+            protect_content=True,
+            caption="Use Telegram Settings → Devices → Link Desktop Device on your own account.",
+        )
+        user = await waiter
+        if user.id != owner or user.bot:
+            await client.log_out()
+            await message.reply_text(
+                "Account does not match OWNER_ID. Pairing rejected."
+            )
+            return None
         try:
-            await old["client"].disconnect()
-        except Exception:
-            pass
-
-    client = TelegramClient(StringSession(), API_ID, API_HASH)
-    await client.connect()
-    qr_login = await client.qr_login()
-    url = qr_login.url
-
-    PENDING[user_id] = {"client": client, "qr": qr_login, "created": time.time()}
-
-    img = qrcode.make(url)
-    buf = io.BytesIO()
-    img.save(buf, format="PNG")
-    buf.seek(0)
-    buf.name = "login_qr.png"
-
-    await update.message.reply_photo(
-        photo=buf,
-        caption=(
-            "Scan in Telegram → Settings → Devices → Link Desktop Device.\n\n"
-            f"Or tap: {url}\n\n"
-            "Session sends automatically after approve."
-        ),
-    )
-    asyncio.create_task(wait_qr_bg(update, user_id, client, qr_login))
+            write_private(SESSION_FILE, client.session.save())
+        except OSError:
+            await client.log_out()
+            await message.reply_text("Cannot save session. Check DATA_DIR permissions.")
+            return None
+        return client.session
+    except SessionPasswordNeededError:
+        await message.reply_text(
+            "Two-step verification is enabled. Run python start.py --login in a private terminal. "
+            "Never send your password here."
+        )
+    except TimeoutError:
+        await message.reply_text("QR expired. Send /qr for a new code.")
+    finally:
+        if waiter is not None:
+            waiter.cancel()
+            await asyncio.gather(waiter, return_exceptions=True)
+        await client.disconnect()
+        if photo is not None:
+            with suppress(TelegramError, OSError):
+                await photo.delete()
 
 
-@owner_only
-async def done(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    user_id = update.effective_user.id
-    data = PENDING.get(user_id)
-    if not data:
-        return await update.message.reply_text("Send /qr first.")
-    try:
-        if await data["client"].is_user_authorized():
-            await finish_login(update, user_id, data["client"])
+async def pair(token, owner, api_id, api_hash):
+    app = Application.builder().token(token).build()
+    private_owner = filters.ChatType.PRIVATE & filters.User(user_id=owner)
+    ready = asyncio.get_running_loop().create_future()
+    pending = None
+
+    async def help_message(update, context):
+        await update.message.reply_text(
+            "Send /qr to link your own account. The worker starts automatically. "
+            "Never send login codes or passwords here."
+        )
+
+    async def request_qr(update, context):
+        nonlocal pending
+        if ready.done():
             return
-    except Exception:
-        pass
-    await update.message.reply_text("Not authorized yet. Scan, then /done.")
+        if pending and not pending.done():
+            await update.message.reply_text(
+                "A QR code is already active. Wait for it to expire."
+            )
+            return
+        pending = asyncio.create_task(complete(update.message))
 
+    async def complete(message):
+        try:
+            session = await scan(message, owner, api_id, api_hash)
+            if session:
+                ready.set_result(session)
+                await message.reply_text("Linked. Starting the userbot.")
+        except (
+            TelegramError,
+            RPCError,
+            OSError,
+            TypeError,
+            ValueError,
+            RuntimeError,
+        ) as exc:
+            logger.error("Pairing error (%s)", type(exc).__name__)
+            if not ready.done():
+                with suppress(TelegramError, OSError):
+                    await message.reply_text(
+                        "Pairing failed. Check configuration and retry /qr."
+                    )
+        except Exception as exc:
+            if not ready.done():
+                ready.set_exception(exc)
+            raise
 
-@owner_only
-async def password(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    user_id = update.effective_user.id
-    data = PENDING.get(user_id)
-    if not data or not data.get("needs_password"):
-        return await update.message.reply_text("No pending 2FA step.")
-    if not context.args:
-        return await update.message.reply_text("Usage: /password <password>")
-    try:
-        await data["client"].sign_in(password=context.args[0].strip())
-    except Exception as e:
-        return await update.message.reply_text(f"2FA error: {e}")
-    await finish_login(update, user_id, data["client"])
+    async def on_error(update, context):
+        logger.error("Bot API error (%s)", type(context.error).__name__)
 
-
-def main() -> None:
-    app = Application.builder().token(BOT_TOKEN).build()
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("qr", qr))
-    app.add_handler(CommandHandler("done", done))
-    app.add_handler(CommandHandler("password", password))
-    logger.info("Pair bot starting...")
-    app.run_polling(allowed_updates=Update.ALL_TYPES)
+    app.add_error_handler(on_error)
+    app.add_handler(
+        CommandHandler(["start", "done"], help_message, filters=private_owner)
+    )
+    app.add_handler(CommandHandler("qr", request_qr, filters=private_owner))
+    async with app:
+        await app.start()
+        try:
+            await app.updater.start_polling(
+                allowed_updates=["message"],
+                drop_pending_updates=True,
+                bootstrap_retries=0,
+            )
+            logger.info("Waiting for a private /qr from the configured owner.")
+            return await ready
+        finally:
+            if app.updater.running:
+                await app.updater.stop()
+            await app.stop()
+            if pending:
+                if ready.cancelled() or not ready.done():
+                    pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
 
 
 if __name__ == "__main__":
+    from start import main
+
     main()

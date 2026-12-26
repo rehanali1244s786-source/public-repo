@@ -7,3 +7,9 @@ vv_*
 settings.json
 cookies.txt
 www.youtube.com_cookies.txt
+.venv/
+.env.*
+!.env.example
+.ruff_cache/
+*.session-*
+*cookies*.txt
