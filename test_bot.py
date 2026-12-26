@@ -134,7 +134,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
         client.run_until_disconnected = AsyncMock()
         await userbot.main(client)
         handlers = client.list_event_handlers()
-        self.assertEqual(len(handlers), 18)
+        self.assertEqual(len(handlers), 19)
         for fn, event in handlers:
             if not fn.__name__.endswith("_listener"):
                 self.assertTrue(event.outgoing)
