@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace as Obj
@@ -13,10 +14,11 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import yt_dlp
 from telegram.ext import Application
-from telethon import TelegramClient, events
+from telethon import TelegramClient, errors, events
 from telethon.crypto import AuthKey
 from telethon.errors import SessionPasswordNeededError
 from telethon.sessions import StringSession
+from telethon.tl import types
 from yt_dlp.postprocessor.ffmpeg import FFmpegExtractAudioPP
 
 import config
@@ -412,3 +414,159 @@ class ViewCommandTests(unittest.IsolatedAsyncioTestCase):
             self.client.send_file.assert_awaited_once()
             self.assertEqual(self.client.send_file.await_args.args[0], target)
             self.client.send_file.reset_mock()
+
+
+class ResponseTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(userbot.MENU_REFS, clear=True))
+        self.enterContext(patch.dict(userbot.SONG_REFS, clear=True))
+        self.enterContext(
+            patch.object(userbot, "SETTINGS", userbot.DEFAULT_SETTINGS.copy())
+        )
+        self.enterContext(patch.object(userbot, "SETTINGS_LOCK", asyncio.Lock()))
+        self.event = Obj(
+            chat_id=7,
+            id=30,
+            reply=AsyncMock(),
+            client=AsyncMock(),
+            pattern_match=Mock(),
+            reply_to_msg_id=29,
+            reply_to=None,
+        )
+        self.event.pattern_match.group.return_value = "song"
+        self.photo = types.InputMediaPhoto(types.InputPhoto(7, 8, b"reference"))
+        self.audio = types.InputMediaDocument(types.InputDocument(9, 10, b"audio"))
+        self.send = self.event.client.send_file
+
+    async def test_cold_menu_replies_while_picture_uploads(self):
+        userbot.SETTINGS["pic_b64"] = "YWJj"
+        text_ready = asyncio.Event()
+
+        async def reply(text):
+            self.assertIn(".ping", text)
+            text_ready.set()
+
+        async def upload(*args, **kwargs):
+            await text_ready.wait()
+            return Obj(media=self.photo)
+
+        self.event.reply.side_effect = reply
+        self.send.side_effect = upload
+        await asyncio.wait_for(userbot.menu(self.event), 2)
+        self.assertIs(userbot.MENU_REFS["pic_b64"], self.photo)
+
+    async def test_menu_reuses_refs_until_branding_changes(self):
+        userbot.SETTINGS.update(pic_b64="YWJj", music_b64="YWJj")
+        self.send.side_effect = [
+            Obj(media=self.photo),
+            Obj(media=self.audio),
+            None,
+            None,
+        ]
+        await userbot.menu(self.event)
+        await userbot.menu(self.event)
+        self.assertIs(self.send.await_args_list[2].args[1], self.photo)
+        self.assertIn(".ping", self.send.await_args_list[2].kwargs["caption"])
+        self.assertIs(self.send.await_args_list[3].args[1], self.audio)
+        with patch.object(userbot, "write_private"):
+            await userbot.botpic_clear(self.event)
+        self.assertNotIn("pic_b64", userbot.MENU_REFS)
+        self.assertIn("music_b64", userbot.MENU_REFS)
+
+    async def test_expired_photo_is_uploaded_again(self):
+        userbot.SETTINGS["pic_b64"] = "YWJj"
+        userbot.MENU_REFS["pic_b64"] = self.photo
+        self.send.side_effect = [
+            errors.FileReferenceExpiredError(request=None),
+            Obj(media=self.photo),
+        ]
+        await userbot.menu(self.event)
+        self.assertEqual(self.send.await_count, 2)
+        self.assertEqual(self.send.await_args.args[1].getvalue(), b"abc")
+
+    async def test_search_does_not_wait_for_status_reply(self):
+        uploaded = asyncio.Event()
+
+        async def reply(*args, **kwargs):
+            await uploaded.wait()
+            return AsyncMock()
+
+        async def upload(*args, **kwargs):
+            uploaded.set()
+            return Obj(media=self.audio)
+
+        self.send.side_effect = upload
+        self.event.reply.side_effect = reply
+        with patch.object(
+            userbot, "_yt_search_and_mp3", return_value=("track", "fake.mp3")
+        ):
+            await asyncio.wait_for(userbot.play(self.event), 2)
+        self.assertTrue(uploaded.is_set())
+
+    async def test_song_cache_scoped_to_chat_and_query(self):
+        self.send.return_value = Obj(media=self.audio)
+        with patch.object(
+            userbot, "_yt_search_and_mp3", return_value=("track", "fake.mp3")
+        ) as search:
+            await userbot.play(self.event)
+            await userbot.play(self.event)
+            self.assertIs(self.send.await_args.args[1], self.audio)
+            self.assertEqual(search.call_count, 1)
+            self.event.chat_id = 8
+            await userbot.play(self.event)
+            self.event.pattern_match.group.return_value = "different"
+            await userbot.play(self.event)
+            self.assertEqual(search.call_count, 3)
+
+    async def test_expired_and_stale_song_refs(self):
+        self.send.side_effect = [
+            Obj(media=self.audio),
+            errors.FileReferenceExpiredError(request=None),
+            Obj(media=self.audio),
+            Obj(media=self.audio),
+        ]
+        with patch.object(
+            userbot, "_yt_search_and_mp3", return_value=("track", "fake.mp3")
+        ) as search:
+            await userbot.play(self.event)
+            await userbot.play(self.event)
+            self.assertEqual(search.call_count, 2)
+            userbot.SONG_REFS[(7, "song")] = (0, self.audio, "old")
+            await userbot.play(self.event)
+            self.assertEqual(search.call_count, 3)
+
+    async def test_pin_uses_local_id_and_rejects_cross_chat_reply(self):
+        await userbot.pin(self.event)
+        self.event.client.pin_message.assert_awaited_once_with(7, 29)
+        self.event.reply_to = Obj(reply_to_peer_id=types.PeerUser(8))
+        await userbot.pin(self.event)
+        self.event.client.pin_message.assert_awaited_once()
+
+    async def test_settings_writes_keep_order_and_do_not_block_replies(self):
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        release = threading.Event()
+        snapshots = []
+
+        def slow_write(updated):
+            snapshots.append(updated)
+            loop.call_soon_threadsafe(started.set)
+            if not release.wait(timeout=3):
+                raise AssertionError("Worker loop was blocked")
+
+        with patch.object(userbot, "_save_settings", slow_write):
+            first = asyncio.create_task(
+                userbot.update_settings(self.event, "saved", name="first")
+            )
+            try:
+                await asyncio.wait_for(started.wait(), 2)
+                second = asyncio.create_task(
+                    userbot.update_settings(self.event, "saved", bio="second")
+                )
+                await userbot.ping(self.event)
+                self.event.reply.assert_awaited_once_with("Pong!")
+            finally:
+                release.set()
+            await asyncio.gather(first, second)
+        self.assertEqual(snapshots[-1]["name"], "first")
+        self.assertEqual(snapshots[-1]["bio"], "second")

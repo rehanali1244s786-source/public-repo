@@ -9,11 +9,11 @@ import os
 import shutil
 import tempfile
 import time
+from collections import OrderedDict
 from pathlib import Path
 
-from telethon import events
+from telethon import errors, events, utils
 from telethon.errors import FloodWaitError, RPCError
-from yt_dlp.utils import YoutubeDLError
 
 from config import DATA_DIR, write_private
 
@@ -24,6 +24,19 @@ SETTINGS_FILE = DATA_DIR / "settings.json"
 logger = logging.getLogger(__name__)
 
 MESSAGE_ERRORS = (RPCError, OSError, ValueError, TypeError, RuntimeError)
+
+STALE_MEDIA = (
+    errors.FileReferenceEmptyError,
+    errors.FileReferenceExpiredError,
+    errors.FileReferenceInvalidError,
+    errors.FilerefUpgradeNeededError,
+    errors.MediaEmptyError,
+)
+MENU_REFS = {}
+SONG_REFS = OrderedDict()
+SONG_CACHE_SECONDS = 300
+SONG_CACHE_LIMIT = 32
+SETTINGS_LOCK = asyncio.Lock()
 
 AUTOVIEW = {}
 DELSPAM = {}
@@ -56,16 +69,29 @@ def load_settings():
 SETTINGS = load_settings()
 
 
+def _save_settings(updated):
+    write_private(SETTINGS_FILE, json.dumps(updated))
+
+
 async def update_settings(event, success, **changes):
-    updated = {**SETTINGS, **changes}
     try:
-        write_private(SETTINGS_FILE, json.dumps(updated))
+        # Keep writes ordered even when a large branding file takes time to save.
+        async with SETTINGS_LOCK:
+            updated = {**SETTINGS, **changes}
+            write = asyncio.create_task(asyncio.to_thread(_save_settings, updated))
+            try:
+                await asyncio.shield(write)
+            finally:
+                # A cancelled handler must not leave a thread overwriting newer settings.
+                await write
+                SETTINGS.update(changes)
+                for key in changes:
+                    MENU_REFS.pop(key, None)
     except OSError:
         logger.error("Could not write settings in DATA_DIR")
         return await safe_reply(
             event, "Settings not saved. Check DATA_DIR permissions."
         )
-    SETTINGS.update(changes)
     await safe_reply(event, success)
 
 
@@ -139,40 +165,72 @@ def menu_text():
     )
 
 
+def media_reference(message):
+    """Keep only the Telegram file reference, never the entire sent message."""
+    media = getattr(message, "media", None)
+    if media is not None:
+        try:
+            return utils.get_input_media(media)
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def _menu_file(encoded, name):
+    buf = io.BytesIO(base64.b64decode(encoded))
+    buf.name = name
+    return buf
+
+
+async def send_menu_attachment(event, key, name, caption=None):
+    encoded = SETTINGS.get(key)
+    if not encoded:
+        return
+    ref = MENU_REFS.get(key)
+    if ref is not None:
+        try:
+            await event.client.send_file(event.chat_id, ref, caption=caption)
+            return
+        except STALE_MEDIA:
+            MENU_REFS.pop(key, None)
+    buf = await asyncio.to_thread(_menu_file, encoded, name)
+    if SETTINGS.get(key) is not encoded:
+        if key == "pic_b64" and caption:
+            await safe_reply(event, caption)
+        return
+    sent = await event.client.send_file(event.chat_id, buf, caption=caption)
+    ref = media_reference(sent)
+    if ref is not None and SETTINGS.get(key) is encoded:
+        MENU_REFS[key] = ref
+
+
 @events.register(events.NewMessage(pattern=r"^\.menu$", outgoing=True))
 async def menu(event):
     text = menu_text()
-
-    if SETTINGS.get("pic_b64"):
-        try:
-            raw = base64.b64decode(SETTINGS["pic_b64"])
-            buf = io.BytesIO(raw)
-            buf.seek(0)
-            buf.name = "menu_pic.jpg"
-            await event.client.send_file(
-                event.chat_id,
-                buf,
-                caption=text if len(text.encode("utf-16-le")) <= 2048 else None,
-                force_document=False,
+    # A cached photo can carry the menu in a single request. On cold starts
+    # show commands before waiting for the first image upload.
+    captioned = "pic_b64" in MENU_REFS and len(text.encode("utf-16-le")) <= 2048
+    try:
+        if captioned:
+            await send_menu_attachment(event, "pic_b64", "menu_pic.jpg", text)
+        elif SETTINGS.get("pic_b64"):
+            await asyncio.gather(
+                safe_reply(event, text),
+                send_menu_attachment(event, "pic_b64", "menu_pic.jpg"),
             )
-            if len(text.encode("utf-16-le")) > 2048:
-                await safe_reply(event, text)
-        except MESSAGE_ERRORS:
-            logger.exception("menu pic send failed")
+        else:
             await safe_reply(event, text)
-    else:
-        await safe_reply(event, text)
-
+    except MESSAGE_ERRORS:
+        logger.exception("menu pic send failed")
+        if captioned:
+            await safe_reply(event, text)
     if SETTINGS.get("music_b64"):
         try:
-            raw = base64.b64decode(SETTINGS["music_b64"])
-            buf = io.BytesIO(raw)
-            buf.seek(0)
-            buf.name = SETTINGS.get("music_name", "menu_music.mp3")
-            await event.client.send_file(
-                event.chat_id,
-                buf,
-                caption=f"🎵 {fancy(SETTINGS.get('name', 'ABDUL MD [dock]'))} — Menu Audio",
+            await send_menu_attachment(
+                event,
+                "music_b64",
+                SETTINGS["music_name"],
+                f"🎵 {fancy(SETTINGS['name'])} — Menu Audio",
             )
         except MESSAGE_ERRORS:
             logger.exception("menu music send failed")
@@ -241,7 +299,7 @@ async def save_brand_media(event, kind):
         return await safe_reply(event, "Download failed.")
     if not data or len(data) > limit:
         return await safe_reply(event, "Use a nonempty file up to 10 MiB.")
-    encoded = base64.b64encode(data).decode("ascii")
+    encoded = (await asyncio.to_thread(base64.b64encode, data)).decode("ascii")
     if kind == "image":
         await update_settings(event, "Menu picture saved.", pic_b64=encoded)
     else:
@@ -255,7 +313,7 @@ async def save_brand_media(event, kind):
 @events.register(events.NewMessage(pattern=r"^\.ping$", outgoing=True))
 async def ping(event):
     start = time.monotonic()
-    msg = await safe_reply(event, "Pinging...")
+    msg = await safe_reply(event, "Pong!")
     if not msg:
         return
     ms = int((time.monotonic() - start) * 1000)
@@ -267,11 +325,12 @@ async def ping(event):
 
 @events.register(events.NewMessage(pattern=r"^\.pin$", outgoing=True))
 async def pin(event):
-    reply = await event.get_reply_message()
-    if not reply:
-        return await safe_reply(event, "Reply to a message with .pin")
+    reply_id = event.reply_to_msg_id
+    peer = getattr(event.reply_to, "reply_to_peer_id", None)
+    if not reply_id or (peer is not None and utils.get_peer_id(peer) != event.chat_id):
+        return await safe_reply(event, "Reply to a message in this chat with .pin")
     try:
-        await event.client.pin_message(event.chat_id, reply.id)
+        await event.client.pin_message(event.chat_id, reply_id)
         await safe_reply(event, "Pinned.")
     except MESSAGE_ERRORS:
         await safe_reply(event, "Cannot pin this message. Check pin permissions.")
@@ -460,6 +519,7 @@ def cookie_copy(directory):
 
 def _yt_search_and_mp3(query, work_dir):
     import yt_dlp
+    from yt_dlp.utils import YoutubeDLError
 
     if not all(shutil.which(name) for name in ("ffmpeg", "ffprobe")):
         raise PlayError("Install FFmpeg and ffprobe on the worker.")
@@ -519,31 +579,68 @@ async def play_status(event, msg, text):
     await safe_reply(event, text, parse_mode=None)
 
 
+async def send_song(event, file, caption):
+    return await event.client.send_file(
+        event.chat_id, file, caption=caption, reply_to=event.id, parse_mode=None
+    )
+
+
+async def replay_song(event, key):
+    now = time.monotonic()
+    while SONG_REFS and next(iter(SONG_REFS.values()))[0] <= now:
+        SONG_REFS.popitem(last=False)
+    cached = SONG_REFS.get(key)
+    if not cached:
+        return False
+    _, ref, caption = cached
+    try:
+        await send_song(event, ref, caption)
+    except STALE_MEDIA:
+        SONG_REFS.pop(key, None)
+        return False
+    return True
+
+
 @events.register(events.NewMessage(pattern=r"^\.play(?:\s+(.+))?$", outgoing=True))
 async def play(event):
     query = (event.pattern_match.group(1) or "").strip()
     if not query:
         return await safe_reply(event, "Usage: .play <song name>")
-    msg = await safe_reply(event, "Searching YouTube…")
+    key = (event.chat_id, query)
+    try:
+        if await replay_song(event, key):
+            return
+    except MESSAGE_ERRORS:
+        return await safe_reply(event, "Could not send the audio.")
+
+    # Start the search and the Telegram acknowledgement together. Neither
+    # the initial reply nor a progress edit has to finish before upload.
+    status = asyncio.create_task(safe_reply(event, "Searching YouTube…"))
     try:
         with tempfile.TemporaryDirectory(prefix="play_") as work_dir:
             title, mp3_path = await asyncio.to_thread(
                 _yt_search_and_mp3, query, work_dir
             )
-            await play_status(event, msg, f"Uploading: {title[:450]}")
-            await event.client.send_file(
-                event.chat_id,
-                mp3_path,
-                caption=f"🎵 {title[:450]}",
-                reply_to=event.id,
-                parse_mode=None,
-            )
-        await play_status(event, msg, "Audio sent.")
+            caption = f"🎵 {title[:450]}"
+            sent = await send_song(event, mp3_path, caption)
+            ref = media_reference(sent)
+            if ref is not None:
+                SONG_REFS[key] = (time.monotonic() + SONG_CACHE_SECONDS, ref, caption)
+                SONG_REFS.move_to_end(key)
+                if len(SONG_REFS) > SONG_CACHE_LIMIT:
+                    SONG_REFS.popitem(last=False)
+        result = "Audio sent."
     except PlayError as exc:
-        await play_status(event, msg, str(exc))
-    except (YoutubeDLError, *MESSAGE_ERRORS) as exc:
+        result = str(exc)
+    except MESSAGE_ERRORS as exc:
         logger.warning("Playback failed (%s)", type(exc).__name__)
-        await play_status(event, msg, "Could not download or send the audio.")
+        result = "Could not download or send the audio."
+    except asyncio.CancelledError:
+        status.cancel()
+        raise
+    finally:
+        msg = await status
+    await play_status(event, msg, result)
 
 
 async def main(client):

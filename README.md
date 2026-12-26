@@ -33,6 +33,12 @@ The Railway and Nixpacks start command uses `/opt/venv/bin/python start.py`. The
 - If a download needs cookies, supply a private Netscape-format file via `YT_COOKIES_FILE` or its contents via `YT_COOKIES`. The worker tries public access first and uses an isolated temporary copy for retries.
 - Menu pictures and audio are limited to 10 MiB each. Changes are stored in `DATA_DIR/settings.json`. The chat toggles reset on restart. Use care with `.delspam on` because it deletes other people's messages.
 
+## Response time
+
+- `.menu` sends the command list while a new picture uploads. Later requests can send the picture with the list in its caption. Changing the picture or music clears its saved Telegram file reference.
+- `.play` starts searching while the status message is being sent. Repeating the same query in the same chat within five minutes can reuse the uploaded audio. The worker holds up to 32 recent query and file references in memory. A restart clears them.
+- `.ping` replies with “Pong!” and then adds the measured time for that reply. This measures the worker’s round trip to Telegram. Client display time, uploads and YouTube searches can take longer.
+
 ## Offline checks
 
 Run `python -m unittest -v` and `python -m pip check`. Tests use simulated Telegram and YouTube responses. The audio test converts a generated tone to MP3 when FFmpeg and ffprobe are on PATH.
