@@ -19,6 +19,7 @@ from config import DATA_DIR, write_private
 
 COOKIES_FILE = os.getenv("YT_COOKIES_FILE", "cookies.txt")
 YT_COOKIES = os.getenv("YT_COOKIES", "").strip()
+SIM_API_URL = os.getenv("SIM_API_URL", "").strip()
 
 SETTINGS_FILE = DATA_DIR / "settings.json"
 logger = logging.getLogger(__name__)
@@ -151,6 +152,7 @@ def menu_text():
         "│ ◦ .vv — View-once grabber\n"
         "│ ◦ .autoview [on/off] — Status or toggle\n"
         "│ ◦ .play <song> — YT → MP3\n"
+        "│ ◦ .sim <number> — SIM lookup\n"
         "│ ◦ .delspam on/off — Auto delete\n"
         "│ ◦ .delspam (reply) — Delete msg\n"
         "╰────────────\n\n"
@@ -243,6 +245,66 @@ async def owner_cmd(event):
         event,
         "👑 ABDUL MD [dock]\nOwner: @dockworldwide\nChannel: https://t.me/dockworldwide",
     )
+
+
+# ================= SIM LOOKUP =================
+def _sim_fetch(number):
+    import requests
+
+    return requests.get(f"{SIM_API_URL}?number={number}", timeout=10)
+
+
+@events.register(events.NewMessage(pattern=r"^\.sim(?:\s+(.+))?$", outgoing=True))
+async def sim(event):
+    raw = (event.pattern_match.group(1) or "").strip()
+    if not raw:
+        return await safe_reply(event, "Usage: .sim 923114257759")
+    number = "".join(ch for ch in raw if ch.isdigit())
+    if len(number) < 10:
+        return await safe_reply(event, f"Invalid number: {number}")
+
+    if not SIM_API_URL:
+        return await safe_reply(event, "SIM_API_URL not set in .env")
+
+    msg = await safe_reply(event, f"🔍 Searching: {number}...")
+
+    try:
+        response = await asyncio.to_thread(_sim_fetch, number)
+    except Exception as exc:
+        logger.warning("SIM fetch failed (%s)", type(exc).__name__)
+        return await play_status(event, msg, "Timeout or network error.")
+
+    if response.status_code != 200:
+        return await play_status(event, msg, f"API error: {response.status_code}")
+
+    try:
+        data = response.json()
+    except ValueError:
+        return await play_status(event, msg, "Bad API response.")
+
+    records = []
+    if isinstance(data, list):
+        records = data
+    elif isinstance(data, dict):
+        for key in ("detail", "records", "data"):
+            if isinstance(data.get(key), list):
+                records = data[key]
+                break
+
+    if not records:
+        return await play_status(event, msg, f"No records for {number}")
+
+    lines = [f"✅ RESULTS — {number}", f"Records: {len(records)}", "━" * 24, ""]
+    for i, r in enumerate(records, 1):
+        lines.append(f"#{i} {r.get('name', r.get('owner', 'N/A'))}")
+        lines.append(f"   Number: {r.get('mobile', r.get('number', 'N/A'))}")
+        lines.append(
+            f"   CNIC: {r.get('cNIC', r.get('cnic', r.get('idcard', 'N/A')))}"
+        )
+        lines.append(f"   Address: {r.get('address', r.get('location', 'N/A'))}")
+        if i < len(records):
+            lines.append("")
+    await play_status(event, msg, "\n".join(lines))
 
 
 # ================= BRANDING =================
