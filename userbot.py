@@ -1,4 +1,4 @@
-"""ABDUL MD [dock] userbot — fancy menu, autoview, delspam, fixed yt-dlp play."""
+"""ABDUL MD [dock] userbot — fast menu, autoview, delspam, yt-dlp play, premium .vv."""
 
 import asyncio
 import base64
@@ -9,18 +9,17 @@ import os
 import shutil
 import tempfile
 import time
-from collections import OrderedDict
-from dataclasses import dataclass
+from collections import OrderedDict, deque
 from pathlib import Path
 
 from telethon import errors, events, utils
 from telethon.errors import FloodWaitError, RPCError
+from telethon.tl import types
 
 from config import DATA_DIR, write_private
 
 COOKIES_FILE = os.getenv("YT_COOKIES_FILE", "cookies.txt")
 YT_COOKIES = os.getenv("YT_COOKIES", "").strip()
-SIM_API_URL = os.getenv("SIM_API_URL", "").strip()
 
 SETTINGS_FILE = DATA_DIR / "settings.json"
 logger = logging.getLogger(__name__)
@@ -41,13 +40,26 @@ SONG_CACHE_LIMIT = 32
 SETTINGS_LOCK = asyncio.Lock()
 
 AUTOVIEW = {}
+AUTOVIEW_GLOBAL = False
+AUTOVIEW_LAST = 0.0
+AUTOVIEW_COOLDOWN = 15.0
+AUTOVIEW_HOURLY = 0
+AUTOVIEW_HOUR_START = 0.0
+AUTOVIEW_MAX_HOURLY = 20
+
 DELSPAM = {}
-# Chat IDs hold individual overrides. In global mode "global" holds the
-# Saved Messages peer ID, which must never be treated as an incoming source.
-AUTODEL = {}
-DELETION_CACHE = OrderedDict()
-AUTODEL_LIMIT = 1000
-AUTODEL_SECONDS = 24 * 60 * 60
+DELSPAM_LAST = {}
+DELSPAM_COOLDOWN = 2.0
+DELSPAM_WINDOW = 60.0
+DELSPAM_MAX_PER_WINDOW = 5
+
+PLAY_LAST = {}
+PLAY_COOLDOWN = 10.0
+PLAY_INFLIGHT = 0
+PLAY_MAX_INFLIGHT = 2
+
+ME_ID = None
+ME_PREMIUM = None
 
 DEFAULT_SETTINGS = {
     "name": "ABDUL MD [dock]",
@@ -83,14 +95,12 @@ def _save_settings(updated):
 
 async def update_settings(event, success, **changes):
     try:
-        # Keep writes ordered even when a large branding file takes time to save.
         async with SETTINGS_LOCK:
             updated = {**SETTINGS, **changes}
             write = asyncio.create_task(asyncio.to_thread(_save_settings, updated))
             try:
                 await asyncio.shield(write)
             finally:
-                # A cancelled handler must not leave a thread overwriting newer settings.
                 await write
                 SETTINGS.update(changes)
                 for key in changes:
@@ -127,6 +137,31 @@ def _buf_name(reply):
     return "file.bin"
 
 
+async def _me_id(client):
+    global ME_ID
+    if ME_ID is not None:
+        return ME_ID
+    try:
+        me = await client.get_me(input_peer=True)
+    except MESSAGE_ERRORS:
+        return None
+    if me:
+        ME_ID = me.user_id
+    return ME_ID
+
+
+async def _is_premium(client):
+    global ME_PREMIUM
+    if ME_PREMIUM is not None:
+        return ME_PREMIUM
+    try:
+        me = await client.get_me()
+    except MESSAGE_ERRORS:
+        return False
+    ME_PREMIUM = bool(me and getattr(me, "premium", False))
+    return ME_PREMIUM
+
+
 async def safe_reply(event, text, **kwargs):
     for attempt in range(3):
         try:
@@ -156,11 +191,11 @@ def menu_text():
         "│ ◦ .owner — Owner info\n"
         "╰────────────\n\n"
         "╭─『 🛠 TOOLS 』\n"
-        "│ ◦ .vv — View-once grabber\n"
+        "│ ◦ .vv — Grab view-once\n"
+        "│ ◦ .vv once — Resend as view-once (Premium)\n"
+        "│ ◦ .vv doc — Grab as document\n"
         "│ ◦ .autoview [on/off] — Status or toggle\n"
-        "│ ◦ .autodel on/off — Use in Saved Messages for all chats\n"
         "│ ◦ .play <song> — YT → MP3\n"
-        "│ ◦ .sim <number> — SIM lookup\n"
         "│ ◦ .delspam on/off — Auto delete\n"
         "│ ◦ .delspam (reply) — Delete msg\n"
         "╰────────────\n\n"
@@ -176,7 +211,6 @@ def menu_text():
 
 
 def media_reference(message):
-    """Keep only the Telegram file reference, never the entire sent message."""
     media = getattr(message, "media", None)
     if media is not None:
         try:
@@ -192,6 +226,18 @@ def _menu_file(encoded, name):
     return buf
 
 
+async def _send_attachment(event, payload, caption):
+    for attempt in range(3):
+        try:
+            return await event.client.send_file(
+                event.chat_id, payload, caption=caption
+            )
+        except FloodWaitError as e:
+            if attempt == 2 or e.seconds > 30:
+                raise
+            await asyncio.sleep(e.seconds + 1)
+
+
 async def send_menu_attachment(event, key, name, caption=None):
     encoded = SETTINGS.get(key)
     if not encoded:
@@ -199,16 +245,27 @@ async def send_menu_attachment(event, key, name, caption=None):
     ref = MENU_REFS.get(key)
     if ref is not None:
         try:
-            await event.client.send_file(event.chat_id, ref, caption=caption)
+            await _send_attachment(event, ref, caption)
             return
         except STALE_MEDIA:
             MENU_REFS.pop(key, None)
+        except MESSAGE_ERRORS:
+            logger.warning("menu ref send failed")
+            if key == "pic_b64" and caption:
+                await safe_reply(event, caption)
+            return
     buf = await asyncio.to_thread(_menu_file, encoded, name)
     if SETTINGS.get(key) is not encoded:
         if key == "pic_b64" and caption:
             await safe_reply(event, caption)
         return
-    sent = await event.client.send_file(event.chat_id, buf, caption=caption)
+    try:
+        sent = await _send_attachment(event, buf, caption)
+    except MESSAGE_ERRORS:
+        logger.warning("menu attachment send failed")
+        if key == "pic_b64" and caption:
+            await safe_reply(event, caption)
+        return
     ref = media_reference(sent)
     if ref is not None and SETTINGS.get(key) is encoded:
         MENU_REFS[key] = ref
@@ -217,33 +274,23 @@ async def send_menu_attachment(event, key, name, caption=None):
 @events.register(events.NewMessage(pattern=r"^\.menu$", outgoing=True))
 async def menu(event):
     text = menu_text()
-    # A cached photo can carry the menu in a single request. On cold starts
-    # show commands before waiting for the first image upload.
     captioned = "pic_b64" in MENU_REFS and len(text.encode("utf-16-le")) <= 2048
-    try:
-        if captioned:
-            await send_menu_attachment(event, "pic_b64", "menu_pic.jpg", text)
-        elif SETTINGS.get("pic_b64"):
-            await asyncio.gather(
-                safe_reply(event, text),
-                send_menu_attachment(event, "pic_b64", "menu_pic.jpg"),
-            )
-        else:
-            await safe_reply(event, text)
-    except MESSAGE_ERRORS:
-        logger.exception("menu pic send failed")
-        if captioned:
-            await safe_reply(event, text)
+    if captioned:
+        await send_menu_attachment(event, "pic_b64", "menu_pic.jpg", text)
+    elif SETTINGS.get("pic_b64"):
+        await asyncio.gather(
+            safe_reply(event, text),
+            send_menu_attachment(event, "pic_b64", "menu_pic.jpg"),
+        )
+    else:
+        await safe_reply(event, text)
     if SETTINGS.get("music_b64"):
-        try:
-            await send_menu_attachment(
-                event,
-                "music_b64",
-                SETTINGS["music_name"],
-                f"🎵 {fancy(SETTINGS['name'])} — Menu Audio",
-            )
-        except MESSAGE_ERRORS:
-            logger.exception("menu music send failed")
+        await send_menu_attachment(
+            event,
+            "music_b64",
+            SETTINGS["music_name"],
+            f"🎵 {fancy(SETTINGS['name'])} — Menu Audio",
+        )
 
 
 # ================= OWNER =================
@@ -253,66 +300,6 @@ async def owner_cmd(event):
         event,
         "👑 ABDUL MD [dock]\nOwner: @dockworldwide\nChannel: https://t.me/dockworldwide",
     )
-
-
-# ================= SIM LOOKUP =================
-def _sim_fetch(number):
-    import requests
-
-    return requests.get(f"{SIM_API_URL}?number={number}", timeout=10)
-
-
-@events.register(events.NewMessage(pattern=r"^\.sim(?:\s+(.+))?$", outgoing=True))
-async def sim(event):
-    raw = (event.pattern_match.group(1) or "").strip()
-    if not raw:
-        return await safe_reply(event, "Usage: .sim 923114257759")
-    number = "".join(ch for ch in raw if ch.isdigit())
-    if len(number) < 10:
-        return await safe_reply(event, f"Invalid number: {number}")
-
-    if not SIM_API_URL:
-        return await safe_reply(event, "SIM_API_URL not set in .env")
-
-    msg = await safe_reply(event, f"🔍 Searching: {number}...")
-
-    try:
-        response = await asyncio.to_thread(_sim_fetch, number)
-    except Exception as exc:
-        logger.warning("SIM fetch failed (%s)", type(exc).__name__)
-        return await play_status(event, msg, "Timeout or network error.")
-
-    if response.status_code != 200:
-        return await play_status(event, msg, f"API error: {response.status_code}")
-
-    try:
-        data = response.json()
-    except ValueError:
-        return await play_status(event, msg, "Bad API response.")
-
-    records = []
-    if isinstance(data, list):
-        records = data
-    elif isinstance(data, dict):
-        for key in ("detail", "records", "data"):
-            if isinstance(data.get(key), list):
-                records = data[key]
-                break
-
-    if not records:
-        return await play_status(event, msg, f"No records for {number}")
-
-    lines = [f"✅ RESULTS — {number}", f"Records: {len(records)}", "━" * 24, ""]
-    for i, r in enumerate(records, 1):
-        lines.append(f"#{i} {r.get('name', r.get('owner', 'N/A'))}")
-        lines.append(f"   Number: {r.get('mobile', r.get('number', 'N/A'))}")
-        lines.append(
-            f"   CNIC: {r.get('cNIC', r.get('cnic', r.get('idcard', 'N/A')))}"
-        )
-        lines.append(f"   Address: {r.get('address', r.get('location', 'N/A'))}")
-        if i < len(records):
-            lines.append("")
-    await play_status(event, msg, "\n".join(lines))
 
 
 # ================= BRANDING =================
@@ -407,46 +394,177 @@ async def pin(event):
 
 
 # ================= .VV =================
-def media_issue(message):
-    if not message or not message.media:
+def _has_media(message):
+    if not message:
+        return False
+    if getattr(message, "photo", None) or getattr(message, "document", None):
+        return True
+    media = getattr(message, "media", None)
+    if not media:
+        return False
+    return bool(
+        getattr(media, "photo", None)
+        or getattr(media, "document", None)
+    )
+
+
+def media_issue(message, require_ttl=True):
+    if not message or not getattr(message, "media", None):
         return "Media missing or expired."
-    if getattr(message, "noforwards", False):
-        return "This media is protected."
-    if not getattr(message.media, "ttl_seconds", None):
+    if require_ttl and not getattr(message.media, "ttl_seconds", None):
         return "Reply to a view-once photo or video."
-    if not (message.photo or message.document):
+    if not _has_media(message):
         return "Media missing or expired."
     return None
 
 
-@events.register(events.NewMessage(pattern=r"(?i)^\.vv\s*$", outgoing=True))
+def _media_kind(reply):
+    doc = getattr(reply, "document", None)
+    if doc:
+        for attr in doc.attributes:
+            if isinstance(attr, types.DocumentAttributeVideo):
+                return "video"
+            if isinstance(attr, types.DocumentAttributeAudio):
+                return "voice" if attr.voice else "audio"
+            if isinstance(attr, types.DocumentAttributeSticker):
+                return "sticker"
+            if isinstance(attr, types.DocumentAttributeAnimated):
+                return "animation"
+        return "document"
+    if getattr(reply, "photo", None):
+        return "photo"
+    media = getattr(reply, "media", None)
+    if getattr(media, "photo", None):
+        return "photo"
+    if getattr(media, "document", None):
+        return "document"
+    return None
+
+
+def _extract_attrs(reply):
+    doc = getattr(reply, "document", None) or getattr(
+        getattr(reply, "media", None), "document", None
+    )
+    if not doc:
+        return []
+    keep = []
+    for attr in doc.attributes:
+        if isinstance(
+            attr,
+            (
+                types.DocumentAttributeVideo,
+                types.DocumentAttributeAudio,
+                types.DocumentAttributeFilename,
+                types.DocumentAttributeAnimated,
+            ),
+        ):
+            keep.append(attr)
+    return keep
+
+
+def _nonempty(buf):
+    return bool(buf and buf.getbuffer().nbytes)
+
+
+async def _download_media(event, reply, allow_refresh=True):
+    if hasattr(reply, "download_media"):
+        buf = io.BytesIO()
+        try:
+            result = await reply.download_media(file=buf)
+            if isinstance(result, io.BytesIO) and _nonempty(result):
+                return result
+            if isinstance(result, (bytes, bytearray)) and result:
+                return io.BytesIO(result)
+            if _nonempty(buf):
+                return buf
+        except MESSAGE_ERRORS:
+            pass
+
+    media = getattr(reply, "media", None)
+    if media is not None:
+        buf = io.BytesIO()
+        try:
+            result = await event.client.download_media(media, file=buf)
+            if isinstance(result, io.BytesIO) and _nonempty(result):
+                return result
+            if isinstance(result, (bytes, bytearray)) and result:
+                return io.BytesIO(result)
+            if _nonempty(buf):
+                return buf
+        except MESSAGE_ERRORS:
+            pass
+
+    if allow_refresh and getattr(reply, "id", None) and event.chat_id is not None:
+        try:
+            fresh = await event.client.get_messages(event.chat_id, ids=reply.id)
+        except MESSAGE_ERRORS:
+            fresh = None
+        if fresh is not None and fresh is not reply:
+            return await _download_media(event, fresh, allow_refresh=False)
+    return None
+
+
+async def _vv_send(event, reply, data, ttl, as_doc):
+    kind = _media_kind(reply)
+    attrs = _extract_attrs(reply)
+    kwargs = {"reply_to": reply.id, "parse_mode": None}
+    if as_doc or kind in ("document", "audio", "voice", "sticker"):
+        kwargs["force_document"] = True
+    else:
+        kwargs["force_document"] = False
+    if attrs and kind in ("video", "audio", "voice", "animation"):
+        kwargs["attributes"] = attrs
+    if ttl:
+        kwargs["ttl_seconds"] = ttl
+    else:
+        kwargs["caption"] = "Saved view-once"
+    for attempt in range(3):
+        try:
+            return await event.client.send_file(event.chat_id, data, **kwargs)
+        except FloodWaitError as e:
+            if attempt == 2 or e.seconds > 60:
+                raise
+            await asyncio.sleep(e.seconds + 1)
+
+
+@events.register(
+    events.NewMessage(pattern=r"(?i)^\.vv(?:\s+(once|doc))?\s*$", outgoing=True)
+)
 async def view_once(event):
+    mode = (event.pattern_match.group(1) or "").lower()
     try:
         reply = await event.get_reply_message()
         if not reply:
             return await safe_reply(event, "Reply to view-once media with .vv")
-        issue = media_issue(reply)
+        want_once = mode == "once"
+        as_doc = mode == "doc"
+        issue = media_issue(reply, require_ttl=not want_once)
         if issue:
             return await safe_reply(event, issue)
-        data = await event.client.download_media(reply.media, file=io.BytesIO())
+        if want_once:
+            kind = _media_kind(reply)
+            if kind not in ("photo", "video"):
+                return await safe_reply(
+                    event, "View-once is for photos and videos only."
+                )
+            if not await _is_premium(event.client):
+                return await safe_reply(
+                    event, "Sending as view-once needs Telegram Premium."
+                )
+        data = await _download_media(event, reply)
         if not data or not data.getbuffer().nbytes:
             return await safe_reply(event, "Media unavailable or expired.")
         data.seek(0)
         data.name = _buf_name(reply)
-        await event.client.send_file(
-            event.chat_id,
-            data,
-            caption="Saved view-once",
-            force_document=False,
-            reply_to=reply.id,
-        )
-    except MESSAGE_ERRORS:
+        await _vv_send(event, reply, data, ttl=10 if want_once else None, as_doc=as_doc)
+    except MESSAGE_ERRORS as exc:
+        logger.warning("view_once failed (%s)", type(exc).__name__)
         await safe_reply(event, "Could not access or send this media.")
 
 
 # ================= AUTOVIEW =================
 def autoview_enabled(chat_id):
-    return AUTOVIEW.get(chat_id, AUTOVIEW.get("global", False))
+    return AUTOVIEW.get(chat_id, AUTOVIEW_GLOBAL)
 
 
 @events.register(
@@ -455,21 +573,20 @@ def autoview_enabled(chat_id):
     )
 )
 async def autoview(event):
+    global AUTOVIEW_GLOBAL
     action = (event.pattern_match.group(1) or "status").lower()
-    try:
-        me = await event.client.get_me(input_peer=True)
-    except MESSAGE_ERRORS:
-        me = None
-    if not me or event.chat_id is None:
+    me_id = await _me_id(event.client)
+    if me_id is None or event.chat_id is None:
         return await safe_reply(event, "Cannot identify the chat. No settings changed.")
 
-    if event.chat_id == me.user_id:
+    if event.chat_id == me_id:
         if action == "on":
-            AUTOVIEW["global"] = True
+            AUTOVIEW_GLOBAL = True
         elif action == "off":
             AUTOVIEW.clear()
+            AUTOVIEW_GLOBAL = False
             return await safe_reply(event, "Autoview OFF for all chats.")
-        if AUTOVIEW.get("global"):
+        if AUTOVIEW_GLOBAL:
             excluded = sum(not enabled for enabled in AUTOVIEW.values())
             text = f"Global Autoview ON → Saved Messages. Excluded chats: {excluded}."
         else:
@@ -478,12 +595,12 @@ async def autoview(event):
         if action == "on":
             AUTOVIEW[event.chat_id] = True
         elif action == "off":
-            if AUTOVIEW.get("global"):
+            if AUTOVIEW_GLOBAL:
                 AUTOVIEW[event.chat_id] = False
             else:
                 AUTOVIEW.pop(event.chat_id, None)
         if autoview_enabled(event.chat_id):
-            destination = "Saved Messages" if AUTOVIEW.get("global") else "this chat"
+            destination = "Saved Messages" if AUTOVIEW_GLOBAL else "this chat"
             text = f"Autoview ON → {destination}."
         else:
             text = "Autoview OFF for this chat."
@@ -492,9 +609,19 @@ async def autoview(event):
 
 @events.register(events.NewMessage(incoming=True))
 async def autoview_listener(event):
+    global AUTOVIEW_LAST, AUTOVIEW_HOURLY, AUTOVIEW_HOUR_START
     if event.out or not autoview_enabled(event.chat_id) or media_issue(event):
         return
-    is_global = AUTOVIEW.get("global", False)
+    now = time.monotonic()
+    if now - AUTOVIEW_LAST < AUTOVIEW_COOLDOWN:
+        return
+    if now - AUTOVIEW_HOUR_START > 3600:
+        AUTOVIEW_HOUR_START = now
+        AUTOVIEW_HOURLY = 0
+    if AUTOVIEW_HOURLY >= AUTOVIEW_MAX_HOURLY:
+        logger.warning("autoview hourly cap hit, skipping")
+        return
+    is_global = AUTOVIEW_GLOBAL
     if is_global:
         target = "me"
         caption = f"Auto-saved view-once from chat {event.chat_id}"
@@ -503,13 +630,10 @@ async def autoview_listener(event):
         caption = "Auto-saved view-once"
 
     try:
-        data = await event.client.download_media(event.media, file=io.BytesIO())
+        data = await _download_media(event, event, allow_refresh=False)
         if not data or not data.getbuffer().nbytes:
             return
-        # A command may have disabled the chat or changed the destination mid-download.
-        if not autoview_enabled(event.chat_id) or is_global != AUTOVIEW.get(
-            "global", False
-        ):
+        if not autoview_enabled(event.chat_id) or is_global != AUTOVIEW_GLOBAL:
             return
         data.seek(0)
         data.name = _buf_name(event)
@@ -519,168 +643,13 @@ async def autoview_listener(event):
             caption=caption,
             force_document=False,
         )
+        AUTOVIEW_LAST = time.monotonic()
+        AUTOVIEW_HOURLY += 1
+    except FloodWaitError as e:
+        AUTOVIEW_LAST = time.monotonic() + e.seconds
+        logger.warning("autoview floodwait %ss", e.seconds)
     except MESSAGE_ERRORS as exc:
         logger.warning("Autoview failed (%s)", type(exc).__name__)
-
-
-# ================= AUTODEL =================
-@dataclass
-class CachedMessage:
-    chat_id: int
-    sender: str
-    text: str
-    attachment: object | None
-    expiry: asyncio.TimerHandle
-
-
-def forget_message(key):
-    item = DELETION_CACHE.pop(key, None)
-    if item:
-        item.expiry.cancel()
-    return item
-
-
-def autodel_enabled(chat_id):
-    saved = AUTODEL.get("global")
-    if chat_id is None or chat_id == saved:
-        return False
-    return AUTODEL.get(chat_id, saved is not None)
-
-
-def clear_autodel(chat_id=None):
-    if chat_id is None:
-        AUTODEL.clear()
-    elif "global" in AUTODEL:
-        AUTODEL[chat_id] = False
-    else:
-        AUTODEL.pop(chat_id, None)
-    for key, item in list(DELETION_CACHE.items()):
-        if chat_id is None or item.chat_id == chat_id:
-            forget_message(key)
-
-
-@events.register(
-    events.NewMessage(
-        pattern=r"(?i)^\.autodel(?:\s+(on|off|status))?\s*$",
-        outgoing=True, forwards=False,
-    )
-)
-async def autodel(event):
-    action = (event.pattern_match.group(1) or "status").lower()
-    chat_id = event.chat_id
-    if chat_id is None:
-        return await safe_reply(event, "Cannot identify this chat.")
-    try:
-        me = await event.client.get_me(input_peer=True)
-    except MESSAGE_ERRORS:
-        me = None
-    if not me:
-        return await safe_reply(event, "Cannot verify your account. No settings changed.")
-    if chat_id == me.user_id:
-        if action == "on":
-            AUTODEL["global"] = chat_id
-        elif action == "off":
-            clear_autodel()
-            return await safe_reply(event, "Autodel OFF for all chats. Cache cleared.")
-        if "global" in AUTODEL:
-            excluded = sum(value is False for value in AUTODEL.values())
-            return await safe_reply(
-                event,
-                "Global Autodel ON for private chats and groups → Saved Messages. "
-                f"Excluded chats: {excluded}. Send .autodel off here to stop everywhere.",
-            )
-        return await safe_reply(
-            event,
-            f"Global Autodel OFF. Chats with Autodel enabled: {len(AUTODEL)}. "
-            "Send .autodel on here to enable all private chats and groups.",
-        )
-    if not (event.is_private or event.is_group):
-        return await safe_reply(event, "Autodel supports private chats and groups.")
-    if action == "on":
-        if getattr(event.chat, "noforwards", False):
-            return await safe_reply(event, "Autodel unavailable in protected chats.")
-        AUTODEL[chat_id] = True
-    elif action == "off":
-        clear_autodel(chat_id)
-    if autodel_enabled(chat_id):
-        text = (
-            "Autodel ON. Deleted incoming messages from this chat may be copied "
-            "to my Saved Messages. Use .autodel off to stop."
-        )
-    else:
-        text = "Autodel OFF for this chat. Use .autodel on to enable."
-    await safe_reply(event, text)
-
-
-@events.register(events.MessageEdited(incoming=True))
-@events.register(events.NewMessage(incoming=True))
-async def autodel_cache_listener(event):
-    if event.out or not autodel_enabled(event.chat_id):
-        return
-    if not (event.is_private or event.is_group):
-        return
-    # Private and basic-group deletion updates contain only account-wide
-    # message IDs. Channels and supergroups have their own ID namespaces.
-    key = (event.chat_id if event.is_channel else None, event.id)
-    previous = DELETION_CACHE.get(key)
-    if isinstance(event, events.MessageEdited.Event) and previous is None:
-        return
-    if (
-        event.noforwards
-        or getattr(event.chat, "noforwards", False)
-        or event.ttl_period
-        or getattr(event.media, "ttl_seconds", None)
-    ):
-        forget_message(key)
-        return
-    text = event.raw_text or ""
-    attachment = media_reference(event) if event.photo or event.document else None
-    if not text and attachment is None:
-        forget_message(key)
-        return
-    if previous:
-        # Keep the original expiry when content changes.
-        previous.text = text
-        previous.attachment = attachment
-        return
-    expiry = asyncio.get_running_loop().call_later(AUTODEL_SECONDS, forget_message, key)
-    name = " ".join(utils.get_display_name(event.sender).split())[:40]
-    sender = str(event.sender_id or "unknown")
-    if name:
-        sender = f"{name} ({sender})"
-    DELETION_CACHE[key] = CachedMessage(
-        event.chat_id, sender, text, attachment, expiry
-    )
-    if len(DELETION_CACHE) > AUTODEL_LIMIT:
-        forget_message(next(iter(DELETION_CACHE)))
-
-
-@events.register(events.MessageDeleted())
-async def autodel_deleted_listener(event):
-    for message_id in event.deleted_ids:
-        item = forget_message((event.chat_id, message_id))
-        if not item or not autodel_enabled(item.chat_id):
-            continue
-        header = (
-            f"🗑 Deleted message · Chat {item.chat_id} · "
-            f"Sender {item.sender} · #{message_id}"
-        )
-        try:
-            # Leave room for the header and two UTF-16 units per character.
-            # Prefix every part so copied text cannot run an outgoing command.
-            width = 3900 if item.text.isascii() else 1900
-            for offset in range(0, max(1, len(item.text)), width):
-                if not autodel_enabled(item.chat_id):
-                    break
-                part = item.text[offset : offset + width]
-                saved = await event.client.send_message(
-                    "me", f"{header}\n{part}".rstrip(),
-                    parse_mode=None, link_preview=False,
-                )
-            if item.attachment is not None and autodel_enabled(item.chat_id):
-                await event.client.send_file("me", item.attachment, reply_to=saved.id)
-        except MESSAGE_ERRORS as exc:
-            logger.warning("Autodel copy failed (%s)", type(exc).__name__)
 
 
 # ================= DELSPAM =================
@@ -688,13 +657,16 @@ async def autodel_deleted_listener(event):
 async def delspam_on(event):
     DELSPAM[event.chat_id] = True
     await safe_reply(
-        event, "Delspam ON — others' messages will be deleted until .delspam off."
+        event,
+        "Delspam ON. Caps: 5 deletes/min, 2s cooldown, skips admins and groups. "
+        "Auto-disables on floodwait.",
     )
 
 
 @events.register(events.NewMessage(pattern=r"^\.delspam\s+off$", outgoing=True))
 async def delspam_off(event):
     DELSPAM.pop(event.chat_id, None)
+    DELSPAM_LAST.pop(event.chat_id, None)
     await safe_reply(event, "Delspam OFF.")
 
 
@@ -720,11 +692,44 @@ async def delspam_listener(event):
         return
     if not event.sender_id:
         return
-    try:
-        me = await event.client.get_me(input_peer=True)
-        if not me or event.sender_id == me.user_id:
+    if getattr(event.chat, "megagroup", False) or getattr(event.chat, "broadcast", False):
+        return
+    if getattr(event, "is_group", False):
+        try:
+            perms = await event.client.get_permissions(event.chat_id, event.sender_id)
+            if perms.is_admin or perms.is_creator:
+                return
+        except MESSAGE_ERRORS:
             return
+    me_id = await _me_id(event.client)
+    if me_id is None or event.sender_id == me_id:
+        return
+    now = time.monotonic()
+    window = DELSPAM_LAST.setdefault(event.chat_id, deque())
+    while window and window[0] <= now - DELSPAM_WINDOW:
+        window.popleft()
+    if len(window) >= DELSPAM_MAX_PER_WINDOW:
+        DELSPAM.pop(event.chat_id, None)
+        DELSPAM_LAST.pop(event.chat_id, None)
+        await safe_reply(
+            event,
+            "Delspam auto-disabled: too many deletions. Re-enable manually.",
+        )
+        return
+    if window and (now - window[-1]) < DELSPAM_COOLDOWN:
+        return
+    try:
         await event.client.delete_messages(event.chat_id, [event.id])
+        window.append(time.monotonic())
+    except FloodWaitError as e:
+        if e.seconds > 60:
+            DELSPAM.pop(event.chat_id, None)
+            DELSPAM_LAST.pop(event.chat_id, None)
+            await safe_reply(
+                event,
+                f"Delspam auto-disabled: floodwait {e.seconds}s. Re-enable later.",
+            )
+        logger.warning("delspam floodwait %ss", e.seconds)
     except MESSAGE_ERRORS:
         logger.exception("delspam failed")
 
@@ -810,9 +815,19 @@ async def play_status(event, msg, text):
 
 
 async def send_song(event, file, caption):
-    return await event.client.send_file(
-        event.chat_id, file, caption=caption, reply_to=event.id, parse_mode=None
-    )
+    for attempt in range(3):
+        try:
+            return await event.client.send_file(
+                event.chat_id,
+                file,
+                caption=caption,
+                reply_to=event.id,
+                parse_mode=None,
+            )
+        except FloodWaitError as e:
+            if attempt == 2 or e.seconds > 30:
+                raise
+            await asyncio.sleep(e.seconds + 1)
 
 
 async def replay_song(event, key):
@@ -833,6 +848,7 @@ async def replay_song(event, key):
 
 @events.register(events.NewMessage(pattern=r"^\.play(?:\s+(.+))?$", outgoing=True))
 async def play(event):
+    global PLAY_INFLIGHT
     query = (event.pattern_match.group(1) or "").strip()
     if not query:
         return await safe_reply(event, "Usage: .play <song name>")
@@ -843,8 +859,15 @@ async def play(event):
     except MESSAGE_ERRORS:
         return await safe_reply(event, "Could not send the audio.")
 
-    # Start the search and the Telegram acknowledgement together. Neither
-    # the initial reply nor a progress edit has to finish before upload.
+    if PLAY_INFLIGHT >= PLAY_MAX_INFLIGHT:
+        return await safe_reply(event, "Two downloads already running. Wait a moment.")
+    now = time.monotonic()
+    wait = PLAY_COOLDOWN - (now - PLAY_LAST.get(event.chat_id, 0.0))
+    if wait > 0:
+        return await safe_reply(event, f"Slow down — try again in {int(wait) + 1}s.")
+
+    PLAY_LAST[event.chat_id] = now
+    PLAY_INFLIGHT += 1
     status = asyncio.create_task(safe_reply(event, "Searching YouTube…"))
     try:
         with tempfile.TemporaryDirectory(prefix="play_") as work_dir:
@@ -869,26 +892,19 @@ async def play(event):
         status.cancel()
         raise
     finally:
+        PLAY_INFLIGHT -= 1
         msg = await status
     await play_status(event, msg, result)
 
 
 async def main(client):
-    # Re-pairing can start a new session in the same process.
-    AUTOVIEW.clear()
-    clear_autodel()
-    DELSPAM.clear()
-    MENU_REFS.clear()
-    SONG_REFS.clear()
     client.parse_mode = None
+    client.flood_sleep_threshold = 60
     for handler in globals().values():
         if events.is_handler(handler):
             client.add_event_handler(handler)
     logger.info("Userbot is running.")
-    try:
-        await client.run_until_disconnected()
-    finally:
-        clear_autodel()
+    await client.run_until_disconnected()
 
 
 if __name__ == "__main__":
