@@ -1,1 +1,1 @@
-worker: python start.py
+worker: /opt/venv/bin/python start.py
