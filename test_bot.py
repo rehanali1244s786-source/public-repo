@@ -129,6 +129,91 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             client.start.assert_not_called()
             client.disconnect.assert_awaited_once()
 
+    async def test_repair_expired_file_at_startup_or_while_running(self):
+        os.environ.update(BOT_TOKEN="12345:test", OWNER_ID="12")
+        owner = Obj(id=12, bot=False)
+        old = example_session().save()
+        fresh = example_session()
+        fresh.auth_key = AuthKey(b"y" * 256)
+        for failure in (
+            None,
+            errors.AuthKeyUnregisteredError,
+            errors.SessionRevokedError,
+            errors.SessionExpiredError,
+        ):
+            config.write_private(self.path, old)
+            first, second = AsyncMock(), AsyncMock()
+            first.add_event_handler = Mock()
+            second.add_event_handler = Mock()
+            first.get_me.return_value = owner if failure else None
+            second.get_me.return_value = owner
+            if failure:
+                first.run_until_disconnected.side_effect = failure(request=None)
+
+            async def repair(*args):
+                first.disconnect.assert_awaited_once()
+                self.assertEqual(self.path.read_text(), old)
+                config.write_private(self.path, fresh.save())
+                return fresh
+
+            with (
+                self.subTest(failure=failure),
+                patch.object(
+                    start, "TelegramClient", side_effect=[first, second]
+                ) as factory,
+                patch.object(pair_bot, "pair", side_effect=repair) as pair,
+                self.assertLogs(start.__name__, level="WARNING"),
+            ):
+                await start.run()
+                pair.assert_awaited_once_with("12345:test", 12, 123, ENV["API_HASH"])
+                factory.assert_called_with(fresh, 123, ENV["API_HASH"])
+                if failure:
+                    first.run_until_disconnected.assert_awaited_once()
+                else:
+                    first.run_until_disconnected.assert_not_called()
+                second.run_until_disconnected.assert_awaited_once()
+                second.disconnect.assert_awaited_once()
+                self.assertEqual(config.read_session().save(), fresh.save())
+
+    async def test_expired_environment_session_is_not_shadowed_by_qr(self):
+        os.environ.update(
+            BOT_TOKEN="12345:test", OWNER_ID="12", SESSION_STRING=example_session().save()
+        )
+        client = AsyncMock()
+        client.get_me.return_value = None
+        with (
+            patch.object(start, "TelegramClient", return_value=client),
+            patch.object(pair_bot, "pair") as pair,
+            self.assertRaisesRegex(config.ConfigError, "SESSION_STRING"),
+        ):
+            await start.run()
+        pair.assert_not_called()
+        client.disconnect.assert_awaited_once()
+        self.assertFalse(self.path.exists())
+
+    async def test_pairing_does_not_mask_account_or_network_errors(self):
+        os.environ.update(BOT_TOKEN="12345:test", OWNER_ID="12")
+        old = example_session().save()
+        config.write_private(self.path, old)
+        for result, expected in (
+            (Obj(id=13, bot=False), config.ConfigError),
+            (Obj(id=12, bot=True), config.ConfigError),
+            (OSError(), OSError),
+            (asyncio.CancelledError(), asyncio.CancelledError),
+        ):
+            client = AsyncMock()
+            client.get_me.side_effect = [result]
+            with (
+                self.subTest(result=result),
+                patch.object(start, "TelegramClient", return_value=client),
+                patch.object(pair_bot, "pair") as pair,
+                self.assertRaises(expected),
+            ):
+                await start.run()
+            pair.assert_not_called()
+            client.disconnect.assert_awaited_once()
+            self.assertEqual(self.path.read_text(), old)
+
     async def test_handlers_register_with_real_telethon(self):
         client = TelegramClient(example_session(), 123, ENV["API_HASH"])
         client.run_until_disconnected = AsyncMock()

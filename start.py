@@ -1,4 +1,4 @@
-"""Start one worker, pairing only when a session is absent."""
+"""Start one worker and offer owner-only pairing for missing or expired sessions."""
 
 import argparse
 import asyncio
@@ -9,7 +9,12 @@ import sys
 
 from telegram.error import TelegramError
 from telethon import TelegramClient
-from telethon.errors import RPCError
+from telethon.errors import (
+    AuthKeyUnregisteredError,
+    RPCError,
+    SessionExpiredError,
+    SessionRevokedError,
+)
 from telethon.sessions import StringSession
 
 from config import (
@@ -55,30 +60,56 @@ async def run(local_login=False):
             )
         return await login_locally(api_id, api_hash, owner)
 
-    if session is None:
-        token = os.getenv("BOT_TOKEN", "").strip()
+    token = os.getenv("BOT_TOKEN", "").strip()
+    while True:
+        if session is None:
+            if not token or not owner:
+                raise ConfigError(
+                    "Supply SESSION_STRING, run python start.py --login locally, "
+                    "or set BOT_TOKEN and OWNER_ID for private QR pairing."
+                )
+            import pair_bot
+
+            session = await pair_bot.pair(token, owner, api_id, api_hash)
+
+        if await run_session(session, api_id, api_hash, owner):
+            return
+
+        # A QR login writes a file. It cannot replace a deployment variable.
+        if os.getenv("SESSION_STRING", "").strip():
+            raise ConfigError(
+                "SESSION_STRING is unauthorized. Replace it or unset it for QR pairing."
+            )
         if not token or not owner:
             raise ConfigError(
-                "Supply SESSION_STRING, run python start.py --login locally, "
-                "or set BOT_TOKEN and OWNER_ID for private QR pairing."
+                "Saved session is unauthorized. Replace it or set BOT_TOKEN and "
+                "OWNER_ID for private QR pairing."
             )
-        import pair_bot
+        logging.getLogger(__name__).warning(
+            "Telegram session is unauthorized. Returning to private owner pairing."
+        )
+        # Leave the file in place until pair() saves a verified replacement.
+        session = None
 
-        session = await pair_bot.pair(token, owner, api_id, api_hash)
 
+async def run_session(session, api_id, api_hash, owner):
+    """Return False only when Telegram no longer accepts this session."""
     import userbot
 
     client = TelegramClient(session, api_id, api_hash)
     try:
         await client.connect()
         me = await client.get_me()
-        if not me or me.bot:
-            raise ConfigError(
-                "User session expired or unauthorized. Replace it or pair again."
-            )
+        if me is None:
+            return False
+        if me.bot:
+            raise ConfigError("Expected a user session, got a bot account.")
         if owner and me.id != owner:
             raise ConfigError("Session does not match OWNER_ID.")
         await userbot.main(client)
+        return True
+    except (AuthKeyUnregisteredError, SessionExpiredError, SessionRevokedError):
+        return False
     finally:
         await client.disconnect()
 

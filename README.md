@@ -25,7 +25,9 @@ The session file contains a login credential. Keep it private. Never send passwo
 
 The Railway and Nixpacks start command uses `/opt/venv/bin/python start.py`. The Dockerfile installs into the same environment. Run one replica. For QR pairing or persistent menu settings, mount a writable volume and set `DATA_DIR` to its path, for example `/data`. Otherwise the default is the working directory.
 
-`SESSION_STRING` takes precedence over `DATA_DIR/userbot.session`. If the active session has expired, stop the worker, clear the invalid value or remove the expired file, and pair again. Unattended startup never waits for terminal input.
+`SESSION_STRING` takes precedence over `DATA_DIR/userbot.session`. If Telegram rejects that variable, replace it or unset it and restart with private QR pairing configured.
+
+With `SESSION_STRING` empty and both `BOT_TOKEN` and `OWNER_ID` set, the worker returns to private pairing if Telegram rejects the saved login at startup or reports a lost session while running. Wait for the log message “Waiting for a private /qr” and send `/qr` in the bot's private chat. The old file stays in place until the owner completes pairing. Chat toggles and media caches reset when the new worker starts. A mismatched account or malformed session still requires manual correction. Unattended startup never waits for terminal input.
 
 ## Audio and settings
 

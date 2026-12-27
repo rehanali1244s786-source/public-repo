@@ -706,6 +706,11 @@ async def play(event):
 
 
 async def main(client):
+    # Re-pairing can start a new session in the same process.
+    AUTOVIEW.clear()
+    DELSPAM.clear()
+    MENU_REFS.clear()
+    SONG_REFS.clear()
     client.parse_mode = None
     for handler in globals().values():
         if events.is_handler(handler):
