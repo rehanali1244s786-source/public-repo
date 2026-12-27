@@ -26,7 +26,6 @@ async def scan(message, owner, api_id, api_hash):
         image = io.BytesIO()
         qrcode.make(login.url).save(image, format="PNG")
         image.seek(0)
-        # Start listening before the QR is visible. Telethon uses its actual expiry.
         waiter = asyncio.create_task(login.wait())
         await asyncio.sleep(0)
         photo = await message.reply_photo(
