@@ -1,6 +1,8 @@
-*
-!requirements.txt
-!config.py
-!start.py
-!pair_bot.py
-!userbot.py
+.git
+.venv
+__pycache__
+*.pyc
+*.session
+.env
+cookies.txt
+data
