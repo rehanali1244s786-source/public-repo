@@ -10,6 +10,7 @@ import shutil
 import tempfile
 import time
 from collections import OrderedDict
+from dataclasses import dataclass
 from pathlib import Path
 
 from telethon import errors, events, utils
@@ -41,6 +42,12 @@ SETTINGS_LOCK = asyncio.Lock()
 
 AUTOVIEW = {}
 DELSPAM = {}
+# Chat IDs hold individual overrides. In global mode "global" holds the
+# Saved Messages peer ID, which must never be treated as an incoming source.
+AUTODEL = {}
+DELETION_CACHE = OrderedDict()
+AUTODEL_LIMIT = 1000
+AUTODEL_SECONDS = 24 * 60 * 60
 
 DEFAULT_SETTINGS = {
     "name": "ABDUL MD [dock]",
@@ -151,6 +158,7 @@ def menu_text():
         "╭─『 🛠 TOOLS 』\n"
         "│ ◦ .vv — View-once grabber\n"
         "│ ◦ .autoview [on/off] — Status or toggle\n"
+        "│ ◦ .autodel on/off — Use in Saved Messages for all chats\n"
         "│ ◦ .play <song> — YT → MP3\n"
         "│ ◦ .sim <number> — SIM lookup\n"
         "│ ◦ .delspam on/off — Auto delete\n"
@@ -515,6 +523,166 @@ async def autoview_listener(event):
         logger.warning("Autoview failed (%s)", type(exc).__name__)
 
 
+# ================= AUTODEL =================
+@dataclass
+class CachedMessage:
+    chat_id: int
+    sender: str
+    text: str
+    attachment: object | None
+    expiry: asyncio.TimerHandle
+
+
+def forget_message(key):
+    item = DELETION_CACHE.pop(key, None)
+    if item:
+        item.expiry.cancel()
+    return item
+
+
+def autodel_enabled(chat_id):
+    saved = AUTODEL.get("global")
+    if chat_id is None or chat_id == saved:
+        return False
+    return AUTODEL.get(chat_id, saved is not None)
+
+
+def clear_autodel(chat_id=None):
+    if chat_id is None:
+        AUTODEL.clear()
+    elif "global" in AUTODEL:
+        AUTODEL[chat_id] = False
+    else:
+        AUTODEL.pop(chat_id, None)
+    for key, item in list(DELETION_CACHE.items()):
+        if chat_id is None or item.chat_id == chat_id:
+            forget_message(key)
+
+
+@events.register(
+    events.NewMessage(
+        pattern=r"(?i)^\.autodel(?:\s+(on|off|status))?\s*$",
+        outgoing=True, forwards=False,
+    )
+)
+async def autodel(event):
+    action = (event.pattern_match.group(1) or "status").lower()
+    chat_id = event.chat_id
+    if chat_id is None:
+        return await safe_reply(event, "Cannot identify this chat.")
+    try:
+        me = await event.client.get_me(input_peer=True)
+    except MESSAGE_ERRORS:
+        me = None
+    if not me:
+        return await safe_reply(event, "Cannot verify your account. No settings changed.")
+    if chat_id == me.user_id:
+        if action == "on":
+            AUTODEL["global"] = chat_id
+        elif action == "off":
+            clear_autodel()
+            return await safe_reply(event, "Autodel OFF for all chats. Cache cleared.")
+        if "global" in AUTODEL:
+            excluded = sum(value is False for value in AUTODEL.values())
+            return await safe_reply(
+                event,
+                "Global Autodel ON for private chats and groups → Saved Messages. "
+                f"Excluded chats: {excluded}. Send .autodel off here to stop everywhere.",
+            )
+        return await safe_reply(
+            event,
+            f"Global Autodel OFF. Chats with Autodel enabled: {len(AUTODEL)}. "
+            "Send .autodel on here to enable all private chats and groups.",
+        )
+    if not (event.is_private or event.is_group):
+        return await safe_reply(event, "Autodel supports private chats and groups.")
+    if action == "on":
+        if getattr(event.chat, "noforwards", False):
+            return await safe_reply(event, "Autodel unavailable in protected chats.")
+        AUTODEL[chat_id] = True
+    elif action == "off":
+        clear_autodel(chat_id)
+    if autodel_enabled(chat_id):
+        text = (
+            "Autodel ON. Deleted incoming messages from this chat may be copied "
+            "to my Saved Messages. Use .autodel off to stop."
+        )
+    else:
+        text = "Autodel OFF for this chat. Use .autodel on to enable."
+    await safe_reply(event, text)
+
+
+@events.register(events.MessageEdited(incoming=True))
+@events.register(events.NewMessage(incoming=True))
+async def autodel_cache_listener(event):
+    if event.out or not autodel_enabled(event.chat_id):
+        return
+    if not (event.is_private or event.is_group):
+        return
+    # Private and basic-group deletion updates contain only account-wide
+    # message IDs. Channels and supergroups have their own ID namespaces.
+    key = (event.chat_id if event.is_channel else None, event.id)
+    previous = DELETION_CACHE.get(key)
+    if isinstance(event, events.MessageEdited.Event) and previous is None:
+        return
+    if (
+        event.noforwards
+        or getattr(event.chat, "noforwards", False)
+        or event.ttl_period
+        or getattr(event.media, "ttl_seconds", None)
+    ):
+        forget_message(key)
+        return
+    text = event.raw_text or ""
+    attachment = media_reference(event) if event.photo or event.document else None
+    if not text and attachment is None:
+        forget_message(key)
+        return
+    if previous:
+        # Keep the original expiry when content changes.
+        previous.text = text
+        previous.attachment = attachment
+        return
+    expiry = asyncio.get_running_loop().call_later(AUTODEL_SECONDS, forget_message, key)
+    name = " ".join(utils.get_display_name(event.sender).split())[:40]
+    sender = str(event.sender_id or "unknown")
+    if name:
+        sender = f"{name} ({sender})"
+    DELETION_CACHE[key] = CachedMessage(
+        event.chat_id, sender, text, attachment, expiry
+    )
+    if len(DELETION_CACHE) > AUTODEL_LIMIT:
+        forget_message(next(iter(DELETION_CACHE)))
+
+
+@events.register(events.MessageDeleted())
+async def autodel_deleted_listener(event):
+    for message_id in event.deleted_ids:
+        item = forget_message((event.chat_id, message_id))
+        if not item or not autodel_enabled(item.chat_id):
+            continue
+        header = (
+            f"🗑 Deleted message · Chat {item.chat_id} · "
+            f"Sender {item.sender} · #{message_id}"
+        )
+        try:
+            # Leave room for the header and two UTF-16 units per character.
+            # Prefix every part so copied text cannot run an outgoing command.
+            width = 3900 if item.text.isascii() else 1900
+            for offset in range(0, max(1, len(item.text)), width):
+                if not autodel_enabled(item.chat_id):
+                    break
+                part = item.text[offset : offset + width]
+                saved = await event.client.send_message(
+                    "me", f"{header}\n{part}".rstrip(),
+                    parse_mode=None, link_preview=False,
+                )
+            if item.attachment is not None and autodel_enabled(item.chat_id):
+                await event.client.send_file("me", item.attachment, reply_to=saved.id)
+        except MESSAGE_ERRORS as exc:
+            logger.warning("Autodel copy failed (%s)", type(exc).__name__)
+
+
 # ================= DELSPAM =================
 @events.register(events.NewMessage(pattern=r"^\.delspam\s+on$", outgoing=True))
 async def delspam_on(event):
@@ -708,6 +876,7 @@ async def play(event):
 async def main(client):
     # Re-pairing can start a new session in the same process.
     AUTOVIEW.clear()
+    clear_autodel()
     DELSPAM.clear()
     MENU_REFS.clear()
     SONG_REFS.clear()
@@ -716,7 +885,10 @@ async def main(client):
         if events.is_handler(handler):
             client.add_event_handler(handler)
     logger.info("Userbot is running.")
-    await client.run_until_disconnected()
+    try:
+        await client.run_until_disconnected()
+    finally:
+        clear_autodel()
 
 
 if __name__ == "__main__":
