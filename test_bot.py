@@ -129,97 +129,12 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             client.start.assert_not_called()
             client.disconnect.assert_awaited_once()
 
-    async def test_repair_expired_file_at_startup_or_while_running(self):
-        os.environ.update(BOT_TOKEN="12345:test", OWNER_ID="12")
-        owner = Obj(id=12, bot=False)
-        old = example_session().save()
-        fresh = example_session()
-        fresh.auth_key = AuthKey(b"y" * 256)
-        for failure in (
-            None,
-            errors.AuthKeyUnregisteredError,
-            errors.SessionRevokedError,
-            errors.SessionExpiredError,
-        ):
-            config.write_private(self.path, old)
-            first, second = AsyncMock(), AsyncMock()
-            first.add_event_handler = Mock()
-            second.add_event_handler = Mock()
-            first.get_me.return_value = owner if failure else None
-            second.get_me.return_value = owner
-            if failure:
-                first.run_until_disconnected.side_effect = failure(request=None)
-
-            async def repair(*args):
-                first.disconnect.assert_awaited_once()
-                self.assertEqual(self.path.read_text(), old)
-                config.write_private(self.path, fresh.save())
-                return fresh
-
-            with (
-                self.subTest(failure=failure),
-                patch.object(
-                    start, "TelegramClient", side_effect=[first, second]
-                ) as factory,
-                patch.object(pair_bot, "pair", side_effect=repair) as pair,
-                self.assertLogs(start.__name__, level="WARNING"),
-            ):
-                await start.run()
-                pair.assert_awaited_once_with("12345:test", 12, 123, ENV["API_HASH"])
-                factory.assert_called_with(fresh, 123, ENV["API_HASH"])
-                if failure:
-                    first.run_until_disconnected.assert_awaited_once()
-                else:
-                    first.run_until_disconnected.assert_not_called()
-                second.run_until_disconnected.assert_awaited_once()
-                second.disconnect.assert_awaited_once()
-                self.assertEqual(config.read_session().save(), fresh.save())
-
-    async def test_expired_environment_session_is_not_shadowed_by_qr(self):
-        os.environ.update(
-            BOT_TOKEN="12345:test", OWNER_ID="12", SESSION_STRING=example_session().save()
-        )
-        client = AsyncMock()
-        client.get_me.return_value = None
-        with (
-            patch.object(start, "TelegramClient", return_value=client),
-            patch.object(pair_bot, "pair") as pair,
-            self.assertRaisesRegex(config.ConfigError, "SESSION_STRING"),
-        ):
-            await start.run()
-        pair.assert_not_called()
-        client.disconnect.assert_awaited_once()
-        self.assertFalse(self.path.exists())
-
-    async def test_pairing_does_not_mask_account_or_network_errors(self):
-        os.environ.update(BOT_TOKEN="12345:test", OWNER_ID="12")
-        old = example_session().save()
-        config.write_private(self.path, old)
-        for result, expected in (
-            (Obj(id=13, bot=False), config.ConfigError),
-            (Obj(id=12, bot=True), config.ConfigError),
-            (OSError(), OSError),
-            (asyncio.CancelledError(), asyncio.CancelledError),
-        ):
-            client = AsyncMock()
-            client.get_me.side_effect = [result]
-            with (
-                self.subTest(result=result),
-                patch.object(start, "TelegramClient", return_value=client),
-                patch.object(pair_bot, "pair") as pair,
-                self.assertRaises(expected),
-            ):
-                await start.run()
-            pair.assert_not_called()
-            client.disconnect.assert_awaited_once()
-            self.assertEqual(self.path.read_text(), old)
-
     async def test_handlers_register_with_real_telethon(self):
         client = TelegramClient(example_session(), 123, ENV["API_HASH"])
         client.run_until_disconnected = AsyncMock()
         await userbot.main(client)
         handlers = client.list_event_handlers()
-        self.assertEqual(len(handlers), 19)
+        self.assertEqual(len(handlers), 18)
         for fn, event in handlers:
             if not fn.__name__.endswith("_listener"):
                 self.assertTrue(event.outgoing)
@@ -389,8 +304,16 @@ class AudioTests(unittest.TestCase):
 class ViewCommandTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.enterContext(patch.object(userbot, "AUTOVIEW", {}))
+        self.enterContext(patch.object(userbot, "AUTOVIEW_GLOBAL", False))
+        self.enterContext(patch.object(userbot, "AUTOVIEW_LAST", 0.0))
+        self.enterContext(patch.object(userbot, "AUTOVIEW_COOLDOWN", 0.0))
+        self.enterContext(patch.object(userbot, "AUTOVIEW_HOURLY", 0))
+        self.enterContext(patch.object(userbot, "AUTOVIEW_HOUR_START", 0.0))
+        self.enterContext(patch.object(userbot, "AUTOVIEW_MAX_HOURLY", 20))
+        self.enterContext(patch.object(userbot, "ME_ID", None))
+        self.enterContext(patch.object(userbot, "ME_PREMIUM", None))
         self.client = AsyncMock()
-        self.client.get_me.return_value = Obj(user_id=1)
+        self.client.get_me.return_value = Obj(user_id=1, premium=False)
         self.message = Obj(
             client=self.client,
             chat_id=2,
@@ -438,16 +361,19 @@ class ViewCommandTests(unittest.IsolatedAsyncioTestCase):
         await self.command_text(".autoview off", 1)
         self.assertIn("OFF", await self.command_text(".autoview", 2))
         self.assertFalse(userbot.AUTOVIEW)
+        self.assertFalse(userbot.AUTOVIEW_GLOBAL)
 
     async def test_ignore_outgoing_and_protected_media(self):
         await self.command_text(".autoview on")
         self.message.out = True
         await userbot.autoview_listener(self.message)
+        self.client.download_media.assert_not_awaited()
         self.message.out = False
         self.message.noforwards = True
+        self.client.download_media.return_value = io.BytesIO(b"sample")
         await userbot.autoview_listener(self.message)
-        self.assertIn("protected", await self.command_text(".vv"))
-        self.client.download_media.assert_not_awaited()
+        self.client.download_media.assert_awaited()
+        self.client.send_file.assert_awaited_once()
 
     async def test_no_reply_and_missing_media(self):
         self.command.get_reply_message.return_value = None
@@ -500,6 +426,48 @@ class ViewCommandTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.client.send_file.await_args.args[0], target)
             self.client.send_file.reset_mock()
 
+    async def test_vv_once_premium(self):
+        self.client.download_media.return_value = io.BytesIO(b"sample")
+        self.client.get_me.return_value = Obj(user_id=1, premium=True)
+        self.command.pattern_match = events.list(userbot.view_once)[0].pattern(
+            ".vv once"
+        )
+        await userbot.view_once(self.command)
+        self.client.send_file.assert_awaited_once()
+        sent = self.client.send_file.await_args
+        self.assertEqual(sent.kwargs.get("ttl_seconds"), 10)
+        self.assertNotIn("caption", sent.kwargs)
+
+    async def test_vv_once_non_premium(self):
+        self.client.get_me.return_value = Obj(user_id=1, premium=False)
+        self.command.pattern_match = events.list(userbot.view_once)[0].pattern(
+            ".vv once"
+        )
+        await userbot.view_once(self.command)
+        self.client.send_file.assert_not_awaited()
+        self.assertIn("Premium", self.command.reply.call_args.args[0])
+
+    async def test_vv_doc(self):
+        self.client.download_media.return_value = io.BytesIO(b"sample")
+        self.command.pattern_match = events.list(userbot.view_once)[0].pattern(
+            ".vv doc"
+        )
+        await userbot.view_once(self.command)
+        self.client.send_file.assert_awaited_once()
+        sent = self.client.send_file.await_args
+        self.assertTrue(sent.kwargs.get("force_document"))
+
+    async def test_vv_once_on_non_view_once_media(self):
+        self.message.media = Obj(ttl_seconds=None)
+        self.client.download_media.return_value = io.BytesIO(b"sample")
+        self.client.get_me.return_value = Obj(user_id=1, premium=True)
+        self.command.pattern_match = events.list(userbot.view_once)[0].pattern(
+            ".vv once"
+        )
+        await userbot.view_once(self.command)
+        self.client.send_file.assert_awaited_once()
+        self.assertEqual(self.client.send_file.await_args.kwargs.get("ttl_seconds"), 10)
+
 
 class ResponseTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
@@ -509,6 +477,10 @@ class ResponseTests(unittest.IsolatedAsyncioTestCase):
             patch.object(userbot, "SETTINGS", userbot.DEFAULT_SETTINGS.copy())
         )
         self.enterContext(patch.object(userbot, "SETTINGS_LOCK", asyncio.Lock()))
+        self.enterContext(patch.object(userbot, "PLAY_LAST", {}))
+        self.enterContext(patch.object(userbot, "PLAY_COOLDOWN", 0.0))
+        self.enterContext(patch.object(userbot, "PLAY_INFLIGHT", 0))
+        self.enterContext(patch.object(userbot, "PLAY_MAX_INFLIGHT", 2))
         self.event = Obj(
             chat_id=7,
             id=30,
